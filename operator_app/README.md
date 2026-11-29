@@ -1,6 +1,6 @@
 # 水面 / 水下机器人 Windows 操作员 Qt App
 
-运行 `python main.py`，选择机器人A或机器人B，再输入所选 Nano 的 IP 地址并点击“进入”。机器人A（水面 F103 / 水下 H7）使用该 IP 的 `8765` 和 `8766` 端口进入控制台。机器人B（水面 H7 / 水下 H7）显示该 IP 和界面待接入提示，可点击“返回选择”。
+运行 `python main.py` 并选择机器人。确认或修改预填的 Nano IP 后点击“进入”。机器人A（水面 F103 / 水下 H7）和机器人B（水面 H7 / 水下 H7）各自使用独立控制进程，水面连接所选 IP 的 `8765` 端口，水下连接 `8766`。关闭控制台并等待进程退出后，可重新选择机器人。B 的 H7 任务、水下机型、DVL 与 G11 摄像头操作见[B 控制台说明](operator_app_189/README.md)。下文的任务与部署记录对应机器人A。
 
 加载地图并完成定位后，进入“自动任务 → 水域弓字形巡游”。设置航线间距，点击“更新航线”后查看蓝色虚线预览，再点击“开始巡游”。机器人按启动时船位选取较大侧水域，规划期间的正常漂移允许接入航段。绿色实线显示本次轨迹。人工暂停后可继续同一次任务，运行或暂停期间锁定间距。ROS 配置和覆盖率口径见[巡游说明](../src/f1_area_patrol/README.md)。
 
@@ -48,10 +48,11 @@ Nano 启动方式见[网关说明](../src/f1_operator_gateway/README.md)。在 W
 ```powershell
 cd operator_app
 python -m pip install -r requirements.txt
+python -m pip install -r operator_app_189/requirements.txt
 python main.py
 ```
 
-在地址框中只填写 IP，例如 `192.168.1.188`。使用 `python main.py --mock` 可离线体验，地址框会预填 `127.0.0.1`。
+机器人A 的默认 IP 为 `192.168.1.188`，机器人B 的默认 IP 为 `192.168.1.189`。首次准备 Windows 环境时，第二条依赖安装命令会为 B 的摄像头安装 PyAV。使用 `python main.py --mock` 可离线体验两套界面，`--surface-only` 可仅打开所选机器人的水面端。兼容参数 `--url` 和 `--under-url` 只覆盖 A 的连接配置。
 
 本次清洗速度更新只使用源码命令行启动，不生成 exe。更新整个 `operator_app/` 后重新运行上述命令即可；指定 Nano（192.168.1.188）已完成接口包、控制器和网关的[部署](../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md#2026-11-16-nano-部署验证)；部署到其他设备时仍需同步更新这些包。使用 PySide6，也兼容开发环境中的 PyQt5。
 
