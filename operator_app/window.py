@@ -37,7 +37,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         super().__init__()
         self.under_url, self.under_mock = under_url, mock
         self.under_panel = None
-        self.setWindowTitle("水面 / 水下机器人控制台" if under_url else "F1 水面机器人控制台")
+        self.setWindowTitle("机器人A · 水面 / 水下控制台" if under_url else "机器人A · 水面控制台")
         self.resize(1500, 920)
         self.setFocusPolicy(Qt.StrongFocus)
         self.worker = SocketWorker(url, mock=mock, parent=self)
@@ -110,7 +110,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         root = QWidget(); self.setCentralWidget(root)
         layout = QVBoxLayout(root); layout.setContentsMargins(18, 14, 18, 14)
         top = QHBoxLayout()
-        title = QLabel("水面 / 水下机器人控制台" if self.under_url else "F1  水面机器人控制台"); title.setObjectName("title")
+        title = QLabel(self.windowTitle()); title.setObjectName("title")
         top.addWidget(title); top.addSpacing(20)
         self.connection = QLabel("连接中…"); self.connection.setObjectName("muted"); top.addWidget(self.connection)
         self.network_latency = LatencyLabel(self.worker.latency, "水面", self.worker.url)
