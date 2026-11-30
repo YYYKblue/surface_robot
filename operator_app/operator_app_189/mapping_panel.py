@@ -130,6 +130,8 @@ class MappingPanel:
                 enabled = enabled and "map_unload" in self.capabilities and mode in ("localization", "error")
             elif action == "retry_export":
                 enabled = enabled and entry.get("recoverable", False)
+            if "h7_navigation" in self.capabilities and action in ("start", "load", "delete"):
+                enabled = enabled and mode == "idle"
             button.setEnabled(bool(enabled))
         self.saved_maps.setEnabled(not local_pending)
         if not supported:

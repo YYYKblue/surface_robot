@@ -87,49 +87,25 @@ def test_manual_coalescing_preserves_all_discrete_commands(app):
     assert worker.send_packet(pose) is False  # Explicit failure, never silent loss.
 
 
-@pytest.mark.parametrize("kind, edge_count", [("l", 2), ("rectangle", 4)])
-def test_mock_workflow_localization_start_completion_and_stale_gate(app, kind, edge_count):
+def test_mock_h7_preview_start_cancel_and_stale_gate(app):
     window = OperatorWindow("unused", mock=True)
     window.show()
     try:
-        wait_until(lambda: bool(window.telemetry) and window.cleaning_speed_slider.isEnabled())
-        window.task_combo.setCurrentIndex(window.task_combo.findData(kind))
-        assert window.cleaning_speed_slider.isEnabled()
-        window.cleaning_speed_slider.setValue(75)
-        window.cleaning_speed_slider.sliderReleased.emit()
-        wait_until(lambda: window.telemetry["tasks"][kind]["cleaning_speed"] == 75 and not window.pending_requests)
-        assert window.cleaning_speed_slider.value() == 75
-        assert window.telemetry["tasks"][kind]["forward_boost_percent"] == 38
-        assert not window.task_buttons["start"].isEnabled()
-        window.pose_button.setChecked(True)
-        window._pose_selected(dict(x=1., y=1., yaw=0., map_revision=1))
-        assert window.publish_pose_button.isEnabled()
-        window._publish_pose()
-        assert not window.task_buttons["start"].isEnabled()
-        wait_until(lambda: window.task_buttons["start"].isEnabled(), timeout=4.)
-        assert window.task_buttons["start"].isEnabled()
-        window._task("start")
-        assert not window.cleaning_speed_slider.isEnabled()
-        assert not window.task_buttons["start"].isEnabled()
-        assert not window.drive_buttons["FORWARD"].isEnabled()
-        wait_until(lambda: "任务完成" in window.task_status.text(), timeout=12.)
-        assert "任务完成" in window.task_status.text()
-        assert "完成时间" in window.result_label.text()
-        assert len(window.seen_completions) == 1
-        assert window.canvas.task_overlay["actual_track"]["point_count"] > 30
-        assert "expected_track" not in window.canvas.task_overlay
-        assert "停车点" not in window.track_status.text()
-        assert "35.0 cm" in window.wall_distance.text()
+        wait_until(lambda: window.mapping_buttons["load"].isEnabled())
+        window.mapping_buttons["load"].click()
+        window.tabs.setCurrentIndex(1)
+        wait_until(lambda: window.h7_actions["preview"].isEnabled())
+        assert not window.h7_actions["bow_start"].isEnabled()
+        window.h7_actions["preview"].click()
+        wait_until(lambda: window.h7_actions["bow_start"].isEnabled())
+        window.h7_actions["bow_start"].click()
+        wait_until(lambda: window.telemetry.get("h7_active") == "bow")
+        wait_until(lambda: (window.canvas.task_overlay.get("actual_track") or {}).get("point_count", 0) > 0)
+        window.h7_actions["cancel"].click()
+        wait_until(lambda: window.telemetry["h7_bow"]["phase"] == "cancelled")
         window.last_telemetry_at = time.monotonic()-2
         window._refresh_controls()
-        assert not window.task_buttons["start"].isEnabled()
-        assert "未知" in window.task_status.text()
-        assert window.canvas.telemetry["pose"] is None
-        assert window.canvas.task_overlay["actual_track"]["point_count"] > 30
-        assert all(not dashed for _, _, dashed in window.canvas._track_layers())
-        assert "过期" in window.track_status.text()
-        assert "停车点" not in window.track_status.text()
-        assert "无有效观测" in window.wall_distance.text()
+        assert not any(button.isEnabled() for button in window.h7_actions.values())
     finally:
         window.close()
 
@@ -406,7 +382,7 @@ def test_cleaning_speed_numeric_commit_sends_raw_integer(app, monkeypatch, value
         window.close()
 
 
-def test_mapping_catalog_save_load_and_text_input_never_drives(app):
+def test_mapping_catalog_save_load_and_preview(app):
     window = OperatorWindow('unused', mock=True)
     window.show()
     try:
@@ -416,24 +392,15 @@ def test_mapping_catalog_save_load_and_text_input_never_drives(app):
         assert window.telemetry['runtime']['mode'] == 'mapping'
         assert not window.pose_button.isEnabled()
         assert not window.task_buttons['start'].isEnabled()
-        # Show mapping tab and type all movement keys, including space.
-        # Find tab through Qt ownership (works independently of layout index).
-        tabs = window.findChild(QTabWidget)
-        tabs.setCurrentIndex(2)
-        window.map_name.setFocus()
-        window.activateWindow()
-        QTest.keyClicks(window.map_name, 'wasd test')
-        assert window.map_name.text() == 'wasd test'
-        assert window.direction == 'STOP' and not window._pressed_keys
-        window.map_name.setText('测试池')
         window._mapping_action('save_end')
-        # Saving and refreshing the catalog are separate WebSocket round trips.
-        wait_until(lambda: (window.saved_maps.currentData() or {}).get('name') == '测试池')
-        assert window.telemetry['runtime']['mode'] == 'idle'
-        assert '测试池.pbstream' in window.mapping_result.text()
+        wait_until(lambda: window.saved_maps.count() == 2 and window.telemetry['runtime']['mode'] == 'idle')
+        name = window.telemetry['runtime']['last_saved']['name']
+        assert name.startswith('map_')
+        window.saved_maps.setCurrentIndex(window.saved_maps.findText(name))
+        wait_until(window.mapping_buttons['load'].isEnabled)
         window._mapping_action('load')
-        wait_until(lambda: window.telemetry['runtime']['current_map'] == '测试池' and window.pose_button.isEnabled())
-        assert not window.task_buttons['start'].isEnabled()
+        wait_until(lambda: window.telemetry['runtime']['current_map'] == name)
+        assert not window.mapping_buttons['start'].isEnabled()
         window._mapping_action('preview')
         wait_until(lambda: window.preview_dialog is not None)
         preview = window.preview_dialog.findChild(MapCanvas)
@@ -828,36 +795,21 @@ def test_map_delete_confirmation_and_unload_controls(app, monkeypatch):
         window.close()
 
 
-def test_area_patrol_mock_preview_spacing_execution(app):
+def test_mock_bow_completion_and_map_unload(app):
     window = OperatorWindow("unused", mock=True)
     window.show()
     try:
-        wait_until(lambda: "area_patrol" in window.telemetry.get("tasks", {}))
-        window.task_combo.setCurrentIndex(window.task_combo.findData("area_patrol"))
-        wait_until(lambda: window.spacing_panel.isEnabled())
-        window.spacing_input.setValue(.30)
-        window.spacing_apply.click()
-        wait_until(lambda: window.telemetry["tasks"]["area_patrol"].get("lane_spacing_m") == .30)
-        wait_until(lambda: bool(window.canvas.task_overlay.get("patrol_plan")))
-        plan = window.canvas.task_overlay["patrol_plan"]
-        assert len(plan["points"]) == 6
-        assert window.cleaning_speed_slider.isHidden()
-        window.pose_button.setChecked(True)
-        window._pose_selected(dict(x=1., y=1., yaw=0., map_revision=1))
-        window._publish_pose()
-        wait_until(lambda: window.task_buttons["start"].isEnabled(), timeout=4.)
-        window.spacing_input.setValue(.35)
-        assert not window.task_buttons["start"].isEnabled()
-        window.spacing_input.setValue(.30)
-        assert window.task_buttons["start"].isEnabled()
-        window._task("start")
-        wait_until(lambda: window.telemetry["tasks"]["area_patrol"]["phase"] == "PATROLLING")
-        assert not window.spacing_panel.isEnabled()
-        window._task("pause")
-        wait_until(lambda: window.telemetry["tasks"]["area_patrol"]["phase"] == "PAUSED")
-        window.task_buttons["pause"].click()
-        wait_until(lambda: window.telemetry["tasks"]["area_patrol"]["phase"] == "COMPLETE", timeout=12.)
-        assert "巡游航段已完成" in window.result_label.text()
+        wait_until(window.mapping_buttons["load"].isEnabled)
+        window.mapping_buttons["load"].click()
+        window.tabs.setCurrentIndex(1)
+        wait_until(window.h7_actions["preview"].isEnabled)
+        window.h7_actions["preview"].click()
+        wait_until(window.h7_actions["bow_start"].isEnabled)
+        window.h7_actions["bow_start"].click()
+        wait_until(lambda: window.telemetry.get("h7_bow", {}).get("phase") == "done", timeout=9.)
+        window.mapping_buttons["unload"].click()
+        wait_until(lambda: window.telemetry["runtime"]["mode"] == "idle" and not window.canvas.map_image)
+        assert not window.canvas.task_overlay.get("patrol_plan")
     finally:
         window.close()
 

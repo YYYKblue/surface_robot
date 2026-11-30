@@ -154,32 +154,12 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         h7_content = QWidget()
         self.h7_task_page.setWidget(h7_content)
         h7_layout = QVBoxLayout(h7_content)
-        self.h7_mode_column = QWidget()
-        self.h7_mode_column.setObjectName("h7Modes")
-        self.h7_mode_column.setStyleSheet("""
-            QWidget#h7Modes QPushButton { text-align:left; padding:4px 12px; }
-            QWidget#h7Modes QPushButton:checked:disabled { background:#dce9f8; color:#244d7b; border-color:#97b4d4; }
-        """)
-        mode_layout = QVBoxLayout(self.h7_mode_column)
-        mode_layout.setContentsMargins(0, 0, 0, 0)
-        mode_layout.setSpacing(4)
-        self.h7_mode_buttons = {}
-        for title, mode in (("寻边与沿边清洗", "edge"), ("双机跟随", "follow"), ("弓字形覆盖", "bow")):
-            button = QPushButton(title)
-            button.setCheckable(True)
-            button.setAutoExclusive(True)
-            mode_layout.addWidget(button)
-            button.clicked.connect(self._refresh_controls)
-            self.h7_mode_buttons[mode] = button
-        self.h7_mode_buttons["edge"].setChecked(True)
-        h7_layout.addWidget(self.h7_mode_column)
         self.h7_status = QLabel("等待地图与任务状态")
         self.h7_status.setWordWrap(True)
         h7_layout.addWidget(self.h7_status)
         self.h7_actions = {}
-        for action, label in (("preview", "预览规划路径"), ("start", "开始寻边与沿边清洗"), ("pause", "暂停任务"),
-                              ("cancel", "取消任务"), ("follow", "启动双机跟随"), ("attach", "接入当前清洗任务"),
-                              ("end_follow", "结束跟随"), ("bow_start", "开始弓字形覆盖")):
+        for action, label in (("preview", "预览规划路径"), ("bow_start", "开始弓字形覆盖"),
+                              ("start_paired", "开始双机巡游（水下跟随）"), ("cancel", "取消任务")):
             button = QPushButton(label)
             button.clicked.connect(lambda _, a=action: self._h7_task(a))
             h7_layout.addWidget(button)
@@ -201,13 +181,14 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.status_bar = QLabel("等待网关状态"); self.status_bar.setObjectName("muted"); layout.addWidget(self.status_bar)
 
     def _h7_task(self, action):
+        button = self.h7_actions.get(action)
+        if button is None or not button.isEnabled():
+            return
         if action != "preview":
             self._stop("task_" + action)
-        modern = "h7_task_plans_v1" in self.capabilities
-        bow = modern and self.h7_mode_buttons["bow"].isChecked()
-        context = dict(map_name=(self.telemetry.get("runtime") or {}).get("current_map")) if modern else {}
-        self._send_request("task", task_type="h7_bow" if bow else "h7_edge",
-                           action="start" if action == "bow_start" else action, **context)
+        current_map = (self.telemetry.get("runtime") or {}).get("current_map")
+        self._send_request("task", task_type="h7_bow", map_name=current_map,
+                           action="start" if action == "bow_start" else action)
 
     def _select_task_page(self):
         h7 = "h7_navigation" in self.capabilities
@@ -220,6 +201,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.reset_device.setVisible(h7)
         self.map_name.setVisible(not h7)
         self.rtk_status.setVisible(not h7)
+        self.wall_distance.setVisible(not h7)
         self.mapping_note.setText("建图时使用手动控制探索。保存并结束后可选择地图启动 FAST-LIO 定位。"
                                   if h7 else "建图时使用手动控制探索。加载固定地图后重新设置初始位姿。")
         for action in ("save", "retry_export", "discard"):
@@ -726,94 +708,64 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
     def _refresh_h7_tasks(self, packet, fresh, operator, local_pending):
         runtime = packet.get("runtime") or {}
         busy = packet.get("task_busy", False)
-        task = packet.get("h7_task") or {}
-        follow = packet.get("h7_follow") or {}
-        device_status = packet.get("devices") or {}
-        self.reset_device.setEnabled(bool(fresh and operator and not local_pending and device_status.get("reset_available")))
-        self.reset_device.setToolTip(device_status.get("message", ""))
-        phase = task.get("phase", "等待控制器回报")
-        distance = task.get("left_wall_distance_cm")
-        self.wall_distance.setText(f"左侧墙距：{distance:.1f} cm" if isinstance(distance, (float, int))
-                                   else "左侧墙距：等待有效回传")
-        modern = "h7_task_plans_v1" in self.capabilities
-        self.h7_mode_column.setVisible(modern)
-        active = packet.get("h7_active", "")
-        mode = next(key for key, button in self.h7_mode_buttons.items() if button.isChecked())
-        if active == "bow":
-            mode = "bow"
-        elif active == "edge" and follow.get("follow_requested"):
-            mode = "follow"
-        elif active == "edge" and mode == "bow":
-            mode = "edge"
-        self.h7_mode_buttons[mode].setChecked(True)
-        self.h7_mode_column.setEnabled(fresh and not busy and not local_pending)
-        family = "bow" if mode == "bow" else "edge"
+        devices = packet.get("devices") or {}
+        self.reset_device.setEnabled(bool(fresh and operator and not local_pending and devices.get("reset_available")))
+        self.reset_device.setToolTip(devices.get("message", ""))
+        supported = "h7_task_plans_v1" in self.capabilities
         bow = packet.get("h7_bow") or {}
         layer = self._h7_tracks.get(self.runtime_session, {})
-        plan = (layer.get("h7_plans") or {}).get(family)
+        plan = (layer.get("h7_plans") or {}).get("bow")
         same_map = (self.runtime_session and self._map_runtime_session == self.runtime_session
                     and self.canvas.map_image is not None
                     and (self.canvas.telemetry.get("map") or {}).get("frame_id") == "map")
         current_map = (self.telemetry.get("runtime") or {}).get("current_map")
         if not same_map or not plan or plan.get("map_name") != current_map:
             plan = None
-        actual = layer.get("actual_track") if same_map and layer.get("h7_track_kind") == family else None
-        run = bow.get("run_id") if family == "bow" else task.get("start_request_id")
+        actual = layer.get("actual_track") if same_map and layer.get("h7_track_kind") == "bow" else None
+        run = bow.get("run_id")
         if actual and actual["map_id"] != current_map:
             actual = None
         if fresh and run and actual and actual["run_id"] != run:
             actual = None
-        if modern:
-            self.canvas.set_task_overlay(dict(patrol_plan=plan, actual_track=actual, map_id=current_map,
-                run_id=actual["run_id"] if actual else None), live=fresh)
-            count = actual["point_count"] if actual else 0
-            self.track_status.setText(f"蓝色虚线 · 规划 {len(plan['points']) if plan else 0} 点　"
-                                      f"绿色实线 · 水面实走 {count} 点")
-        else:
-            self.track_status.setText(f"沿边作业轨迹：{packet.get('h7_track_count', 0)} 点")
-        details = [f"沿边清洗 · {phase}", f"双机跟随 · {follow.get('phase', '等待控制器回报')}"]
-        if modern and family == "bow":
-            bow_phase = bow.get("phase", "待预览")
-            phases = dict(idle="规划就绪", acquiring="正在申请水面控制权", align="对齐航向",
-                          track="循线作业", done="完成", cancelled="已取消")
-            details = [f"弓字形覆盖 · {phases.get(bow_phase, bow_phase)}"]
-            if bow.get("phase") in ("align", "track", "done") and bow.get("segment_count"):
-                details.append(f"航段 {bow['segment']}/{bow['segment_count']}")
-            if bow.get("reason"):
-                details.append(bow["reason"])
-        elif modern:
-            if follow.get("edge_id") is not None:
-                details.append(f"第 {follow['edge_id']} 边 · 水下剩余前进 {follow.get('remaining_ms', 0)/1000:.1f} 秒")
-            details.extend(str(reason) for reason in (task.get("reason"), follow.get("reason")) if reason)
-        if modern and not busy and mode == "follow":
-            if not current_map:
-                details.append("请在“建图与选图”中选择并使用地图")
-            elif not packet.get("h7_localized"):
-                details.append("等待当前地图的实时定位")
+        self.canvas.set_task_overlay(dict(patrol_plan=plan, actual_track=actual, map_id=current_map,
+            run_id=actual["run_id"] if actual else None), live=fresh)
+        count = actual["point_count"] if actual else 0
+        self.track_status.setText(f"蓝色虚线 · 规划 {len(plan['points']) if plan else 0} 点　绿色实线 · 水面实走 {count} 点")
+        phase = bow.get("phase")
+        phases = dict(idle="规划就绪", acquiring="正在申请水面控制权", align="对齐航向",
+                      track="循线作业", finishing="等待水下走完末段", done="完成", cancelled="已取消")
+        details = [f"弓字形覆盖 · {phases.get(phase, phase or '待预览')}"]
+        if bow.get("paired"):
+            details.append("双机巡游 · 水下累计前进 %.0f 秒" % (bow.get("under_earned_ms", 0)/1000))
+            if bow.get("waiting_under"):
+                details.append("水面已停，等待水下走完累计动作")
+        if not supported:
+            details.append("网关尚未声明路径预览功能")
+        elif not current_map:
+            details.append("请在“建图与选图”中选择并使用地图")
+        elif not packet.get("h7_localized"):
+            details.append("等待当前地图的实时定位")
+        if phase in ("align", "track", "done") and bow.get("segment_count"):
+            details.append(f"航段 {bow['segment']}/{bow['segment_count']}")
+        if bow.get("reason"):
+            details.append(bow["reason"])
         for field in ("preparation", "h7_error", "h7_service_result", "h7_stop_result"):
             message = (packet.get(field) or {}).get("message")
             if message:
                 details.append(message)
         self.h7_status.setText("\n".join(details) if fresh else "遥测已过期")
-        start = packet.get("h7_localized") and not busy
-        if modern:
-            shown = {"edge": ("preview", "start", "pause", "cancel", "attach"),
-                     "follow": ("preview", "follow", "attach", "pause", "end_follow"),
-                     "bow": ("preview", "bow_start", "cancel")}[mode]
-            intent = any(p.get("op") == "task" and p.get("action") in ("preview", "start", "follow")
-                         for _, p in self.pending_requests.values())
-            stop = active == family or intent or (family == "edge" and phase == "PAUSED")
-            attach = active == "edge" and task.get("lease_held") and not follow.get("follow_requested")
-            enabled = dict(preview=current_map and not busy, start=start, follow=start, bow_start=start and plan,
-                           pause=stop, cancel=stop, end_follow=stop, attach=attach)
-        else:
-            shown = ("start", "pause", "cancel", "follow", "attach", "end_follow")
-            enabled = dict(start=start, follow=start, end_follow=bool(follow), attach=busy,
-                           pause=busy or phase == "PAUSED", cancel=busy or phase == "PAUSED")
-        for action, button in self.h7_actions.items():
-            button.setVisible(action in shown)
-            button.setEnabled(bool(fresh and operator and enabled.get(action) and
-                                   (not local_pending or action in ("pause", "cancel", "end_follow"))))
+        intent = any(p.get("op") == "task" and p.get("action") in ("preview", "start", "start_paired")
+                     for _, p in self.pending_requests.values())
+        ready = fresh and supported and operator
+        can_plan = ready and current_map and not busy and not local_pending
+        self.h7_actions["preview"].setEnabled(bool(can_plan))
+        self.h7_actions["bow_start"].setEnabled(bool(can_plan and plan and packet.get("h7_localized")))
+        paired_start = self.h7_actions["start_paired"]
+        paired_start.setVisible("under_ready" in bow)
+        paired_start.setEnabled(self.h7_actions["bow_start"].isEnabled() and bow.get("under_ready") is True)
+        paired_start.setToolTip("同点同向起步，水下 20% 档位。每 10 厘米跟进 1 秒。" if bow.get("under_ready")
+                                else "等待水下停车确认、有效 IMU 和跟随桥")
+        self.h7_actions["cancel"].setEnabled(bool(ready and (packet.get("h7_active") == "bow" or intent)))
         self.mapping_buttons["save_end"].setEnabled(bool(fresh and operator and
             runtime.get("mode") == "mapping" and not runtime.get("busy") and not local_pending))
 

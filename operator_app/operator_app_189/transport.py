@@ -441,14 +441,13 @@ class SocketWorker(QThread):
     def _mock_loop(self):
         """Interactive UI fixture only; never opens a hardware connection."""
         import uuid
-        drive_output = dict(min=0, max=100, step=1, firmware_protocol_version=3, available=True)
-        self._receive({"type": "hello", "client_id": "mock", "session_id": "mock-stream",
-                       "drive_output": dict(drive_output), "capabilities": ["task_selection", "initial_pose",
-                       "start_conditions", "task_stop", "task_resume", "task_tracks", "mapping", "map_catalog", "map_delete", "map_unload",
-                       "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "continuous_drive_percent_v1"]})
+        drive_output = dict(min=0, max=100, step=1, firmware_protocol_version=0x42, available=True)
+        self._receive(dict(type="hello", client_id="mock", session_id="mock-stream",
+                           drive_output=drive_output, capabilities=["h7_rs485", "continuous_drive_percent_v1",
+                           "h7_navigation", "h7_task_plans_v1", "mapping", "map_catalog", "map_delete", "map_unload"]))
         control = dict(state="READY", connected=True, source="NANO", motion_authorized=False,
             connection_id="mock-serial", epoch=1, armed=True,
-            allow_fifth_thruster=True, firmware_protocol_version=3, firmware_protocol_compatible=True,
+            allow_fifth_thruster=True, firmware_protocol_version=0x42, firmware_protocol_compatible=True,
             direction="STOP", speed_percent=25, mode="BOTH", target_pwm_bl_br_fl_fr=[1500]*4,
             brush_enabled=False, brush_percent=0, thrust_enabled=False, thrust_percent=0,
             have_sequence=False, ack_sequence=0, sent_sequence=0, result="OK",
@@ -456,250 +455,109 @@ class SocketWorker(QThread):
             rc_valid=False, rc_flags=0, rc_sequence=0, rc_age_sec=-1., rc_channels=[0]*14)
         mock_map = {"resolution": .02, "width": 160, "height": 100,
             "frame_id": "map", "revision": 1, "origin": {"x": 0, "y": 0, "yaw": 0}, "data": [0]*16000}
-        self._receive({"type": "map", "map": dict(mock_map), "runtime_session_id": "mock-session"})
-        runtime = dict(mode="localization", phase="LOCALIZATION", session_id="mock-session", current_map="模拟地图",
-                       scan_fresh=True, pose_fresh=True, map_available=True, busy=False, message="模拟模式，不连接硬件",
-                       maps_directory="模拟工作空间/maps", last_saved=None)
-        catalog = [dict(name="模拟地图", valid=True, saved_at="模拟数据", reason="")]
-        initialized = None
-        active = None
+        runtime = dict(mode="idle", phase="IDLE", session_id="mock-idle", current_map="", scan_fresh=True,
+                       pose_fresh=False, map_available=False, busy=False, maps_directory="模拟工作空间/map")
+        catalog = [dict(name="模拟地图", valid=True)]
+        route = [[.4, .4], [2.8, .4], [2.8, 1.2], [.4, 1.2]]
+        plan, bow, track = {}, {}, []
         started = None
-        tasks = {kind: dict(task_type=kind, phase="IDLE", run_id="", output_enabled=False,
-                           cleaning_speed=0, forward_boost_percent=0,
-                           forward_boost_enabled=False, forward_boost_active=False,
-                           map_id="mock-map", edge_count=2 if kind == "l" else 4) for kind in ("l", "rectangle", "area_patrol")}
-        pose = dict(x=1.15, y=1., yaw=0.)
-        # Synthetic wall endpoints; target lines are independent centre segments.
-        route = [[0., 2.], [3.2, 2.], [3.2, 0.], [0., 0.], [0., 2.]]
-        segments = []
-        for i, (a, b) in enumerate(zip(route, route[1:])):
-            length = math.dist(a, b)
-            tx, ty = (b[0]-a[0])/length, (b[1]-a[1])/length
-            points = [[a[0]+tx*s+ty*.33, a[1]+ty*s-tx*.33]
-                      for s in (.20, length-.40)]
-            segments.append(dict(edge_id=str(i), points=points))
-        for kind, task in tasks.items():
-            task["actual_track"] = dict(frame_id="map", map_id="mock-map", run_id="",
-                                        segments=[], point_count=0, truncated=False)
-        def mock_patrol(spacing):
-            t = tasks["area_patrol"]
-            y0 = min(1.6, max(.4, pose["y"]))
-            sign = 1 if 1.6-y0 >= y0-.4-1e-9 else -1
-            depth = 1.6-y0 if sign == 1 else y0-.4
-            rows = 1 + math.floor(depth/spacing + 1e-9)
-            points = []
-            forward = pose["x"] <= 1.6
-            for row in range(rows):
-                y = y0 + sign*row*spacing
-                xs = (.5, 2.7) if forward else (2.7, .5)
-                if row == 0:
-                    xs = (pose["x"], xs[1])
-                forward = not forward
-                points.extend([[x,y] for x in xs])
-            plan_id = uuid.uuid4().hex
-            t.update(lane_spacing_m=spacing, lane_count=rows, lanes_done=0, reachable_m2=2.2*depth, skipped_m2=2.2*(1.2-depth),
-                     area_coverage=0., plan_id=plan_id, completion_scope="area_patrol")
-            t["actual_track"]["patrol_plan"] = dict(frame_id="map", map_id="mock-map",
-                                                    plan_id=plan_id, points=points)
-
-        mock_patrol(.4)
-        start_pose = dict(pose)
-        last_tracks = 0.
+        pose = None
         sequence = 0
-        while not self.stop_requested.wait(.1):
+
+        def change_map(mode, name=""):
+            nonlocal pose
+            session = uuid.uuid4().hex
+            runtime.update(mode=mode, phase=mode.upper(), session_id=session, current_map=name,
+                           map_available=mode != "idle", pose_fresh=mode != "idle")
+            pose = dict(x=.4, y=.4, yaw=0.) if mode != "idle" else None
+            plan.clear()
+            bow.clear()
+            track.clear()
+            self._receive(dict(type="map", runtime_session_id=session, map=mock_map if pose else None))
+
+        while not self.stop_requested.wait(.05):
             now = time.monotonic()
-            ready = initialized is not None and now-initialized >= 1. and runtime["mode"] == "localization"
-            occupied = active or next((k for k, t in tasks.items() if t["phase"] == "PAUSED"), None)
             for packet in self._take_outgoing():
-                occupied = active or next((k for k, t in tasks.items() if t["phase"] == "PAUSED"), None)
-                op = packet["op"]
-                success, message = True, "模拟操作已接受"
+                op, action = packet["op"], packet.get("action")
+                name = packet.get("name", "")
                 fields = {}
+                success = True
                 if op in ("manual_input", "manual_stop"):
-                    if not occupied or op == "manual_stop":
+                    if started is None or op == "manual_stop":
                         control = self._mock_drive_state(packet, control)
                     continue
-                control = self._mock_drive_state(dict(op="manual_stop"), control)
                 if op == "mapping":
-                    action = packet["action"]
-                    if occupied and action not in ("list", "preview"):
-                        success, message = False, "请先停止清洗任务"
-                    elif action == "list":
+                    known = any(entry["name"] == name for entry in catalog)
+                    if action == "list":
                         fields["maps"] = list(catalog)
-                    elif action == "unload" and runtime["mode"] != "mapping":
-                        initialized, ready = None, False
-                        runtime.update(mode="idle", phase="IDLE", current_map="", session_id=uuid.uuid4().hex)
-                        self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
-                    elif action == "delete" and packet.get("confirm") and packet["name"] != runtime.get("current_map"):
-                        catalog[:] = [e for e in catalog if e["name"] != packet["name"]]
-                        fields["deleted"] = dict(name=packet["name"])
-                        runtime["last_saved"] = None
-                        message = "地图已删除：" + packet["name"]
-                    elif action == "preview":
-                        fields.update(preview=mock_map, name=packet["name"])
-                    elif action == "start" and runtime["mode"] != "mapping":
-                        initialized, ready = None, False
-                        runtime.update(mode="mapping", phase="MAPPING", session_id=uuid.uuid4().hex, current_map="")
-                        mock_map["revision"] += 1
-                        self._receive(dict(type="map", map=dict(mock_map), runtime_session_id=runtime["session_id"]))
-                    elif action in ("save", "save_end") and runtime["mode"] == "mapping":
-                        from datetime import datetime
-                        base = packet.get("name", "").strip() or datetime.now().strftime("%Y%m%d_%H%M%S")
-                        name, index = base, 0
-                        while any(entry["name"] == name for entry in catalog):
-                            index += 1
-                            name = f"{base}_{index:02d}"
-                        catalog.insert(0, dict(name=name, valid=True, saved_at="模拟数据", reason=""))
-                        saved = dict(name=name, paths=[f"模拟工作空间/maps/{name}{s}" for s in (".pbstream", ".pgm", ".yaml")])
-                        fields["saved"] = saved
-                        runtime["last_saved"] = saved
-                        if action == "save_end":
-                            runtime.update(mode="idle", phase="IDLE")
-                            self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
-                    elif action == "discard" and runtime["mode"] == "mapping" and packet.get("confirm"):
-                        runtime.update(mode="idle", phase="IDLE")
-                        self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
-                    elif action == "load" and runtime["mode"] != "mapping":
-                        initialized, ready = None, False
-                        runtime.update(mode="localization", phase="LOCALIZATION", current_map=packet["name"], session_id=uuid.uuid4().hex)
-                        mock_map["revision"] += 1
-                        self._receive(dict(type="map", map=dict(mock_map), runtime_session_id=runtime["session_id"]))
-                        for task in tasks.values():
-                            task.update(phase="IDLE", run_id="", cleaning_speed=0, forward_boost_percent=0, forward_boost_enabled=False)
-                            task["actual_track"].update(run_id="", segments=[], point_count=0)
-                        mock_patrol(.4)
+                    elif action == "preview" and known:
+                        fields.update(preview=mock_map, name=name)
+                    elif started is not None:
+                        success = False
+                    elif action == "start" and runtime["mode"] == "idle":
+                        change_map("mapping")
+                    elif action == "save_end" and runtime["mode"] == "mapping":
+                        name = time.strftime("map_%Y%m%d_%H%M%S_") + str(time.time_ns() % 1000000)
+                        catalog.insert(0, dict(name=name, valid=True))
+                        change_map("idle")
+                        runtime["last_saved"] = dict(name=name, paths=["map/" + name])
+                        fields["maps"] = list(catalog)
+                    elif action == "load" and known and runtime["mode"] == "idle":
+                        change_map("localization", name)
+                    elif action == "unload" and runtime["mode"] == "localization":
+                        change_map("idle")
+                    elif action == "delete" and known and packet.get("confirm") and runtime["mode"] == "idle":
+                        catalog[:] = [entry for entry in catalog if entry["name"] != name]
+                        fields.update(deleted=True, maps=list(catalog))
                     else:
-                        success, message = False, "当前模式不支持此操作"
-                elif op == "initial_pose" and not occupied:
-                    initialized, ready = now, False
-                    pose = {key: packet[key] for key in ("x", "y", "yaw")}
-                    mock_patrol(tasks["area_patrol"]["lane_spacing_m"])
-                elif op == "task":
-                    kind, action = packet["task_type"], packet["action"]
-                    if action == "set_lane_spacing" and kind == "area_patrol":
-                        value = packet.get("spacing_m")
-                        if type(value) not in (int, float) or not .10 <= value <= 10.:
-                            success, message = False, "航线间距必须为 0.10–10 m"
-                        elif occupied is None and tasks[kind]["phase"] in ("IDLE", "CANCELLED", "STOPPED", "COMPLETE"):
-                            mock_patrol(value)
-                        else:
-                            success, message = False, "只能在任务开始前设置航线间距"
-                    elif action == "set_cleaning_speed":
-                        value = packet.get("value")
-                        if type(value) is not int or not 0 <= value <= 100:
-                            success, message = False, "清洗速度必须为 0–100 整数"
-                        elif occupied is None and tasks[kind]["phase"] in ("IDLE", "CANCELLED", "STOPPED", "COMPLETE"):
-                            tasks[kind].update(cleaning_speed=value, forward_boost_percent=(value+1)//2,
-                                               forward_boost_enabled=value > 0)
-                        else:
-                            success, message = False, "只能在任务开始前设置清洗速度"
-                    elif action == "start" and ready and occupied is None:
-                        active, started = kind, now
-                        region = dict(edge_id="edge_0", reference_wall_point=[.2, 2.],
-                                      polygon=[[.1, 2.], [.3, 2.], [.3, 1.15], [.1, 1.15]])
-                        tasks[kind].update(phase="APPROACH_START", run_id=uuid.uuid4().hex,
-                                           start_edge_id="edge_0", current_edge_id="edge_0", start_region=region,
-                                           completion_scope="remaining_open_route" if kind == "l" else "rectangle_route",
-                                           coverage_complete=False, returning_to_start=False)
-                        if kind == "area_patrol":
-                            mock_patrol(tasks[kind]["lane_spacing_m"])
-                            tasks[kind].update(phase="PATROLLING", start_edge_id="", current_edge_id="",
-                                               completion_scope="area_patrol", coverage_complete=None,
-                                               lanes_done=0, area_coverage=0.)
-                        tasks[kind].update(forward_boost_cutoff_reached=False, boost_edge_index=None)
-                        start_pose = dict(pose)
-                        tasks[kind]["actual_track"].update(run_id=tasks[kind]["run_id"],
-                            segments=[[[pose["x"], pose["y"]]]], point_count=1)
-                    elif action == "pause" and active == kind:
-                        tasks[kind].update(paused_phase=tasks[kind]["phase"], phase="PAUSED",
-                                           pause_kind="user", paused_elapsed=now-started)
-                        active = None
-                    elif (action == "resume" and tasks[kind]["phase"] == "PAUSED" and ready
-                          and packet.get("run_id") == tasks[kind]["run_id"]):
-                        active, started = kind, now-tasks[kind]["paused_elapsed"]
-                        tasks[kind]["phase"] = tasks[kind]["paused_phase"]
-                        tasks[kind]["actual_track"]["segments"].append([])
-                    elif action in ("stop", "cancel"):
-                        tasks[kind].update(phase="CANCELLED", pause_kind="")
-                        active = None
+                        success = False
+                elif (op == "task" and packet.get("task_type") == "h7_bow" and runtime["mode"] == "localization"
+                      and packet.get("map_name") == runtime["current_map"]):
+                    if action == "preview" and started is None:
+                        plan["bow"] = dict(frame_id="map", map_name=runtime["current_map"], points=route)
+                        bow.update(map=runtime["current_map"], phase="idle", under_ready=True, segment_count=len(route)-1)
+                    elif action in ("start", "start_paired") and plan and started is None:
+                        started = now
+                        track.clear()
+                        bow.update(run_id=uuid.uuid4().hex, phase="track", lease_held=True, paired=action == "start_paired")
+                    elif action == "cancel":
+                        started = None
+                        bow.update(phase="cancelled", lease_held=False, paired=False)
                     else:
-                        success, message = False, "模拟启动条件未满足"
+                        success = False
                 else:
-                    continue
-                self._receive(dict(type="reply", request_id=packet.get("request_id"), op=op,
-                                       success=success, message=message, **fields))
-            if active:
+                    success = False
+                self._receive(dict(type="reply", op=op, request_id=packet.get("request_id"), success=success,
+                                   message="模拟操作已接受" if success else "模拟操作条件未满足", **fields))
+            if started is not None:
                 elapsed = now-started
-                if active == "area_patrol":
-                    t = tasks[active]
-                    points = [[start_pose["x"], start_pose["y"]], *t["actual_track"]["patrol_plan"]["points"]]
-                    progress = min(elapsed/8, 1.)*(len(points)-1)
-                    idx = min(int(progress), len(points)-2)
-                    a, b, fraction = points[idx], points[idx+1], progress-idx
-                    t.update(lanes_done=int(progress)//2, area_coverage=min(elapsed/8, 1.))
-                elif elapsed < 3:
-                    a, b, fraction = [start_pose["x"], start_pose["y"]], segments[0]["points"][0], elapsed/3
-                else:
-                    progress = min((elapsed-3)/5, 1.)*tasks[active]["edge_count"]
-                    index = min(int(progress), tasks[active]["edge_count"]-1)
-                    a, b = segments[index]["points"]
-                    fraction = progress-index
-                    task = tasks[active]
-                    if task.get("boost_edge_index") != index:
-                        task.update(boost_edge_index=index, forward_boost_cutoff_reached=False)
-                    task["map_front_clearance_m"] = math.dist(a, b)*(1-fraction)+.40
-                    if task["map_front_clearance_m"] <= .8:
-                        task["forward_boost_cutoff_reached"] = True
-                pose = dict(x=a[0]+(b[0]-a[0])*fraction, y=a[1]+(b[1]-a[1])*fraction,
+                for index, (a, b) in enumerate(zip(route, route[1:])):
+                    distance = math.dist(a, b)
+                    travel = 2.
+                    duration = 1. + distance/.1 if bow["paired"] else travel
+                    fraction = min(elapsed/travel, 1.)
+                    if elapsed < duration or index == len(route)-2:
+                        break
+                    elapsed -= duration
+                if bow["paired"]:
+                    prior = sum(math.dist(route[i], route[i+1]) for i in range(index))
+                    bow.update(under_earned_ms=int((prior+fraction*distance)*10+1e-8)*1000,
+                               waiting_under=elapsed >= travel)
+                pose = dict(x=a[0]+fraction*(b[0]-a[0]), y=a[1]+fraction*(b[1]-a[1]),
                             yaw=math.atan2(b[1]-a[1], b[0]-a[0]))
-                history = tasks[active]["actual_track"]
-                history["segments"][-1].append([pose["x"], pose["y"]])
-                history["point_count"] += 1
-                if now-started > 8:
-                    tasks[active].update(phase="COMPLETE", completed_at_ns=time.time_ns(), coverage_complete=None if active == "area_patrol" else True)
-                    active = None
-                elif active != "area_patrol" and now-started > 3:
-                    tasks[active]["phase"] = "FOLLOW"
-            occupied = active or next((k for k, t in tasks.items() if t["phase"] == "PAUSED"), None)
-            for task in tasks.values():
-                task.update(can_resume=task["phase"] == "PAUSED" and ready, resume_blockers=[])
-                editable = task["phase"] in ("IDLE", "CANCELLED", "STOPPED", "COMPLETE")
-                boost_active = (task["forward_boost_enabled"] and task["phase"] == "FOLLOW"
-                                and not task.get("forward_boost_cutoff_reached", False))
-                task.update(forward_boost_editable=editable,
-                    can_set_forward_boost=editable and occupied is None,
-                    can_set_cleaning_speed=editable and occupied is None, cleaning_speed_setting_error="",
-                    forward_boost_active=boost_active,
-                    forward_boost_reason=("disabled" if not task["forward_boost_enabled"] else
-                        "active" if boost_active else "inactive_task" if editable else
-                        "endpoint_cutoff" if task.get("forward_boost_cutoff_reached") else "waiting_follow"))
-                if task["task_type"] == "area_patrol":
-                    task.update(can_set_lane_spacing=editable and occupied is None, can_set_cleaning_speed=False)
-                blockers = []
-                if not ready:
-                    blockers.append(dict(code="localization", message="等待定位稳定"))
-                if occupied:
-                    blockers.append(dict(code="phase", message="任务尚未结束，请继续或取消"))
-                task.update(fresh=True, can_start=not blockers, start_blockers=blockers,
-                            wall_fresh=ready, wall_valid=ready,
-                            center_wall_distance_m=.35 if ready else None)
-            if now - last_tracks >= .5:
-                last_tracks = now
-                self._receive(dict(type="tracks", session_id="mock-stream", tasks=
-                    json.loads(json.dumps({k: t["actual_track"] for k, t in tasks.items()}))))
+                track.append([pose["x"], pose["y"]])
+                bow["segment"] = index+1
+                if index == len(route)-2 and elapsed >= duration:
+                    started = None
+                    bow.update(phase="done", lease_held=False, paired=False)
             sequence += 1
+            self._receive(dict(type="tracks", session_id="mock-stream", runtime_session_id=runtime["session_id"],
+                               map_name=runtime["current_map"], survey=[list(track)] if track else [],
+                               h7_plans=dict(plan), h7_track_kind="bow", h7_track_run=bow.get("run_id")))
             self._receive(dict(type="telemetry", stream=dict(session="mock-stream", sequence=sequence,
-                generated_monotonic=now, generated_unix=time.time(), server_queue_ms=0., control_age_ms=0.), state=dict(control),
-                drive_output=dict(drive_output), control_fresh=True,
-                pose=pose if runtime["mode"] != "idle" else None,
-                runtime=dict(runtime), tasks=json.loads(json.dumps({k: {field: value for field, value in t.items()
-                    if field != "actual_track"} for k, t in tasks.items()})) if runtime["mode"] == "localization" else {}, task_busy=bool(occupied),
-                operation_pending=False, active_tasks=[occupied] if occupied else [], active_client="mock",
-                can_set_initial_pose=occupied is None and runtime["mode"] == "localization",
-                localization=dict(fresh=True, ready=ready, initial_pose_received=initialized is not None,
-                    state="LOCALIZATION_READY" if ready else "LOCALIZATION_CHECK", map_id="mock-map",
-                    pose_fresh=ready, scan_fresh=True, map_available=True, stable_sec=1.,
-                    stable_elapsed_sec=0. if initialized is None else now-initialized)))
+                               generated_monotonic=now), state=dict(control), control_fresh=True, drive_output=drive_output,
+                               pose=pose, runtime=dict(runtime), task_busy=started is not None, h7_bow=dict(bow),
+                               h7_active="bow" if started is not None else "", h7_localized=runtime["mode"] == "localization"))
 
     @staticmethod
     def _mock_drive_state(packet, previous):

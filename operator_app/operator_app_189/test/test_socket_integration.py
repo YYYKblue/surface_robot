@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("websocket")
 pytest.importorskip("websockets")
-hub_module = pytest.importorskip("h7_cleaning.operator_gateway.websocket_hub")
+hub_module = pytest.importorskip("h7_robot_bringup.operator_gateway.websocket_hub")
 
 try:
     from PySide6.QtWidgets import QApplication
@@ -93,9 +93,9 @@ def test_real_socket_compact_map_pose_tracks_and_burst_recovery():
         app.processEvents()
 
 
-@pytest.mark.parametrize("model", ["under_black", "under_blue", "under_dvl"])
+@pytest.mark.parametrize("model", ["under_black", "under_blue"])
 def test_h7_window_negotiates_both_devices_and_sends_session_bound_inputs(model):
-    from h7_cleaning.operator_gateway.endpoint import Endpoint
+    from h7_robot_bringup.operator_gateway.endpoint import Endpoint
 
     app = QApplication.instance() or QApplication([])
     seen = [[], []]
@@ -115,7 +115,7 @@ def test_h7_window_negotiates_both_devices_and_sends_session_bound_inputs(model)
             for i, endpoint in enumerate(endpoints):
                 endpoint.poll(dict(state='READY', connected=True, source='NANO', armed=True, result='OK',
                     available=True, control_fresh=True, report_age_sec=0., ctrl_age_sec=0., ack_age_sec=0.,
-                    model=model if i else 'surface', dvl_service={'id': 0, 'pending': False} if model == 'under_dvl' and i else {},
+                    model=model if i else 'surface',
                     epoch=1, connection_id=f'board-{i}', firmware_protocol_version=0x42))
             pump_events(app)
             if predicate():
@@ -126,7 +126,7 @@ def test_h7_window_negotiates_both_devices_and_sends_session_bound_inputs(model)
         wait(lambda: window.last_telemetry_at and not window.manual_locked and not window.under_panel.locked)
         panel = window.under_panel
         assert panel.model_selector.currentData() == model
-        assert panel.dvl_box.isVisible() == (model == "under_dvl")
+        assert panel.model_selector.count() == 2
         assert window.tabs.widget(1) is window.h7_task_page
         visible_tabs = [window.tabs.tabText(i) for i in range(window.tabs.count()) if window.tabs.isTabVisible(i)]
         assert visible_tabs == ["手动控制", "自动任务", "建图与选图", "诊断日志"]
@@ -135,22 +135,14 @@ def test_h7_window_negotiates_both_devices_and_sends_session_bound_inputs(model)
         wait(lambda: any(p.get('direction') == 'FORWARD' for p in seen[0])
              and any(p.get('direction') == 'LEFT' for p in seen[1]))
         assert all(p['session'] == f'board-{i}' for i in range(2) for p in seen[i])
-        other = 'under_black' if model == 'under_dvl' else 'under_dvl'
+        other = 'under_black' if model == 'under_blue' else 'under_blue'
         panel.model_selector.setCurrentIndex(panel.model_selector.findData(other))
         assert panel.locked and panel.direction == "STOP"
-        assert not panel.buttons["FORWARD"].isEnabled() and not panel.dvl_box.isEnabled()
+        assert not panel.buttons["FORWARD"].isEnabled()
         wait(lambda: any(p['op'] == 'manual_stop' for p in seen[1]))
         panel.model_selector.setCurrentIndex(panel.model_selector.findData(model))
         wait(lambda: not panel.locked)
         assert panel.direction == "STOP"
-        if model == "under_dvl":
-            from operator_app.operator_app_189.underwater import QPushButton
-            actions = panel.dvl_box.findChildren(QPushButton)
-            for button, action in zip(actions, ("start", "stop", "calibrate", "reset_origin")):
-                button.click()
-                wait(lambda: any(p.get("op") == "dvl" and p["action"] == action and p["previous_id"] == 0
-                                 and p["session"] == "board-1" for p in seen[1]))
-            assert len(actions) == 4
         window._stop_all_manual('test')
         wait(lambda: all(any(p['op'] == 'manual_stop' for p in packets) for packets in seen))
     finally:

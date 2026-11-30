@@ -1,7 +1,6 @@
 """Independent underwater controls and transport. Surface task gates do not apply."""
 import math
 import time
-import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 try:
@@ -25,7 +24,7 @@ except ImportError:
 PROTOCOL = "under-operator-v1"
 DEVICE = "h7_under_original_v6"
 FLEET_DEVICE = "h7_under_rs485"
-MODEL_NAMES = {"under_black": "普通黑色", "under_blue": "蓝色", "under_dvl": "黑色 DVL"}
+MODEL_NAMES = {"under_black": "普通黑色", "under_blue": "蓝色"}
 ARROWS = {Qt.Key_Up: "FORWARD", Qt.Key_Down: "REVERSE",
           Qt.Key_Left: "LEFT", Qt.Key_Right: "RIGHT"}
 
@@ -67,8 +66,7 @@ class UnderwaterWorker(SocketWorker):
                 if packet["op"] == "mock_model":
                     model = packet["model"]
                     state.update(model=model, connection_id="under-mock-" + model, direction="STOP",
-                                 speed_percent=0, owner=None, control_generation=state["control_generation"] + 1,
-                                 dvl_service=dict(id=0, pending=False, message="模拟就绪"), dvl={})
+                                 speed_percent=0, owner=None, control_generation=state["control_generation"] + 1)
                 elif packet["op"] == "manual_stop":
                     state.update(direction="STOP", speed_percent=0, owner=None,
                                  control_generation=state["control_generation"] + 1,
@@ -80,11 +78,6 @@ class UnderwaterWorker(SocketWorker):
                         direction, speed = "STOP", 0
                     state.update(direction=direction, speed_percent=speed,
                                  owner="under-mock-client" if speed else None)
-                elif (packet["op"] == "dvl" and state["model"] == "under_dvl"
-                      and packet["control_generation"] == state["control_generation"]
-                      and packet["previous_id"] == state["dvl_service"]["id"]):
-                    state["dvl_service"] = dict(id=packet["previous_id"] + 1, pending=False,
-                                                message="模拟已确认 · " + packet["action"])
             state.update(state="ACTIVE" if state["owner"] else "READY",
                          stop_confirmed=state["direction"] == "STOP")
             sequence += 1
@@ -168,20 +161,6 @@ class UnderwaterPanel(QFrame):
         self.stop_button.setFocusPolicy(Qt.NoFocus)
         self.stop_button.clicked.connect(lambda: self.stop("under_button")); box.addWidget(self.stop_button)
         self.feedback = QLabel("H7 回报：等待新鲜状态"); self.feedback.setWordWrap(True); box.addWidget(self.feedback)
-        self.dvl_box = QFrame()
-        controls = QVBoxLayout(self.dvl_box)
-        self.dvl_status = QLabel()
-        self.dvl_status.setWordWrap(True)
-        controls.addWidget(self.dvl_status)
-        actions = QGridLayout()
-        for i, (key, label) in enumerate((("start", "启动 DVL"), ("stop", "停止 DVL"),
-                                         ("calibrate", "校正"), ("reset_origin", "原点清零"))):
-            button = QPushButton(label)
-            button.clicked.connect(lambda _, action=key: self._dvl_request(action))
-            actions.addWidget(button, i // 2, i % 2)
-        controls.addLayout(actions)
-        box.addWidget(self.dvl_box)
-        self.dvl_box.hide()
         box.addStretch()
         note = QLabel("行走、顶升与滚刷由当前水下机型联动。\n输出百分比不是实测速度。\n遥控接管时，App 停止不覆盖遥控输出，需遥控回中停车。")
         note.setWordWrap(True); note.setObjectName("muted"); box.addWidget(note)
@@ -198,18 +177,6 @@ class UnderwaterPanel(QFrame):
         if model is None and self.protocol_version in (6, 0x41):
             return "under_black"
         return model if isinstance(model, str) else None
-
-    def _dvl_ready(self):
-        service = self.state.get("dvl_service") or {}
-        return (self.model_selector.currentData() == self._reported_model() == "under_dvl"
-                and self._fresh_report() and type(service.get("id")) is int and not service.get("pending"))
-
-    def _dvl_request(self, action):
-        if not self._dvl_ready():
-            return
-        self.worker.send_packet(dict(op="dvl", action=action, request_id=uuid.uuid4().hex,
-            control_generation=self.state.get("control_generation"),
-            previous_id=(self.state.get("dvl_service") or {}).get("id")))
 
     def clear(self):
         self.worker.clear_manual_intent()
@@ -293,15 +260,6 @@ class UnderwaterPanel(QFrame):
                 board = "已收到板端状态，等待指令确认"
             else:
                 board = f"{state.get('source', '—')} · {state.get('direction', '—')} · {state.get('speed_percent', '—')}%"
-        self.dvl_box.setVisible(self.model_selector.currentData() == "under_dvl")
-        service = state.get("dvl_service") or {}
-        self.dvl_box.setEnabled(self._dvl_ready())
-        if self._reported_model() == "under_dvl" and fresh:
-            dvl = state.get("dvl") or {}
-            self.dvl_status.setText(f"DVL · 速度 mm/s {dvl.get('velocity_mm_s') if dvl.get('velocity_valid') else '—'}"
-                                    + (" · 等待板端确认" if service.get("pending") else " · " + service.get("message", "")))
-        else:
-            self.dvl_status.setText("DVL · 等待黑色 DVL 机型回报")
         self.feedback.setText(f"水下手动请求：{self.direction} · {self.requested_speed}%\nH7 回报：{board}")
         self.gate.setToolTip(str(state.get("reason") or "") if self.handshake and self.last_telemetry_at else "")
 
@@ -418,8 +376,6 @@ class UnderwaterPanel(QFrame):
                 self.model_selector.setCurrentIndex(self.model_selector.findData(model))
                 self.model_selector.blockSignals(False)
             self.log_state(state)
-        elif packet.get("type") == "reply" and packet.get("op") == "dvl":
-            self.log("水下", "DVL", {"message": packet.get("message"), "success": packet.get("success")})
         self.refresh()
 
     def log_state(self, state):
