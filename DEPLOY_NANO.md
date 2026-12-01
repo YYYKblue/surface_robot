@@ -101,7 +101,7 @@ ros2 topic echo --once /f1/rtk/status
 
 服务使用 `port: auto`。串口缺席时状态为 `connected=false`，节点会自动重试。收到有效 GGA 后，`/f1/rtk/fix` 给出 ANT1 位置。手动调试时先暂停服务，结束后恢复服务。[RTK 话题和安装参数](src/f1_rtk_driver/README.md#数据约定)
 
-RTK 默认 `port: auto`，可插在任一可用 USB 数据口。驱动在候选 CH340 上被动监听，收到两条结构与校验均有效的 GGA 后连接，拔插后重新识别。现场 H7 同为通用 CH340 时，设置 `/etc/under-control.env` 的 `UNDER_SERIAL_PORT=auto_ch340`。H7 跳过已占用和 1.5 秒监听期内主动输出数据的适配器。对静默候选只先使用既有发现/STOP 握手，运动许可仍由有效 H7 应答和原有控制流程决定。若使用其他型号的 H7 适配器，可指定其唯一 by-id。现场更新 H7 环境后只需重启 `under-control.service`。
+RTK 默认 `port: auto`，可插在任一可用 USB 数据口。驱动在候选 CH340 上被动监听，收到两条结构与校验均有效的 GGA 后连接，拔插后重新识别。现场 H7 同为通用 CH340 时，设置 `/etc/under-control.env` 的 `UNDER_SERIAL_PORT=auto_ch340`。H7 被动监听空闲候选，收到完整且 CRC 正确的水下 V4 单机轮询（05）才回复（06），并按报告中的机型编号识别黑色或蓝色板。若使用其他型号的 H7 适配器，可指定其唯一 by-id。现场更新 H7 环境后只需重启 `under-control.service`。
 
 **2026-11-21 部署记录。** 此前按物理口筛选时，RTK 接在另一插口，接收机持续输出但驱动显示离线。重新核对 USB 后确认三台外设分别为 UVC 摄像头、水面桥和 RTK，H7 当时未接。对 CH340 被动读取 2.5 秒得到 13 条 GGA 和 12 条 HPR，校验均通过。船体参数为安装角 +42°、主天线 x = −0.191 m、y = +0.213 m。
 
@@ -139,7 +139,7 @@ sudoedit /etc/under-control.env
 sudo install -m 0644 under_control/deploy/under-control.service /etc/systemd/system/under-control.service
 ```
 
-H7 使用通用 CH340 时选择 `UNDER_SERIAL_PORT=auto_ch340`，有唯一序列号的其他适配器可填写其专属 by-id。模板的运动许可为 `false`；只会发现和停止握手，核验板端反馈后再改为 `true` 并重启服务。只要配置了串口，停止握手就会写串口，不是被动监听。现有 `192.168.1.188` 的现场配置已为 `true`，设备仍须就绪且收到新的人工输入才会运动；升级时保留现场 env，不用模板覆盖。
+H7 使用通用 CH340 时选择 `UNDER_SERIAL_PORT=auto_ch340`，有唯一序列号的其他适配器可填写其专属 by-id。模板的运动许可为 `false`；只会发现和停止握手，核验板端反馈后再改为 `true` 并重启服务。收到有效 H7 轮询后，停止握手会向该端口写入中位应答。现有 `192.168.1.188` 的现场配置已为 `true`，设备仍须就绪且收到新的人工输入才会运动；升级时保留现场 env，不用模板覆盖。
 
 核对已有服务和端口占用后释放同一 H7 串口。如果确认旧服务确实是被替换的独立 H7 桥，先 `sudo systemctl disable --now nano-h7-bridge.service`；不停止水面 `f1-operator.service` 或雷达服务。然后执行：
 

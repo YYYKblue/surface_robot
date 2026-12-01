@@ -31,7 +31,7 @@ def dual(monkeypatch):
     monkeypatch.setattr(panel.worker, "activate_manual_session", lambda g: True)
     panel.message(dict(type="hello", protocol=PROTOCOL, device=DEVICE, session_id="u",
         client_id="c", capabilities=["under_manual_v1"], _connection_generation=0,
-        drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=6)))
+        drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=0x42)))
     telemetry(panel)
     yield window, surface, under
     window.close()
@@ -42,7 +42,7 @@ def telemetry(panel, **changes):
     state = dict(connected=True, connection_id="serial", control_generation=1, epoch=1,
         available=True, source="NANO", owner=None, armed=True, result="OK",
         reason="ready", report_age_sec=.01, control_fresh=True, direction="STOP",
-        speed_percent=0, firmware_protocol_version=6)
+        speed_percent=0, firmware_protocol_version=0x42)
     state.update(changes)
     panel.message(dict(type="telemetry", protocol=PROTOCOL, device=DEVICE, session_id="u",
         sequence=panel.sequence + 1, state=state, _connection_generation=0,
@@ -141,12 +141,23 @@ def test_h7_feedback_age_includes_gui_wait_and_recovery_needs_new_press(dual):
     window, _, under = dual
     key(window, Qt.Key_Down)
     panel = window.under_panel
-    panel.last_telemetry_at = time.monotonic() - .26
+    panel.last_telemetry_at = time.monotonic() - .41
     panel.tick()
     assert panel.locked and panel.direction == "STOP"
     telemetry(panel)
     panel.tick()
     assert under[-1]["direction"] == "STOP"
+
+
+@pytest.mark.parametrize("model,label", [("under_black", "黑色"), ("under_blue", "蓝色")])
+def test_board_feedback_shows_model_and_only_fresh_acknowledged_target(dual, model, label):
+    panel = dual[0].under_panel
+    telemetry(panel, model=model, direction="LEFT", speed_percent=35)
+    assert f"{label} · NANO · OK · 已确认目标 LEFT 35%" in panel.feedback.text()
+    telemetry(panel, model=model, direction=None, speed_percent=None)
+    assert label in panel.feedback.text() and "已确认目标" not in panel.feedback.text()
+    telemetry(panel, model=model, control_fresh=False)
+    assert panel.locked and "等待新鲜状态" in panel.feedback.text()
 
 
 def test_retired_connection_wrong_protocol_and_unknown_device_cannot_enable(dual):

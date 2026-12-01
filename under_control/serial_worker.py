@@ -1,4 +1,4 @@
-"""One Linux RS485 owner, one outstanding request, no ROS or network calls."""
+"""Passively identify an underwater V4 master, then answer its direct polls."""
 import errno
 import os
 import logging
@@ -7,8 +7,14 @@ import select
 import threading
 import time
 
-from .protocol import decode_report
-from .session import BUS_QUIET, PERIOD, REPLY_TIMEOUT, Session
+from .protocol import PollStream
+from .session import REPORT_TTL, Session
+
+# The board measures its 75 ms slot from the start of the poll. Reserve wire
+# time for both frames (62 + 70 bytes at 115200 8N1) and USB turnaround.
+HOST_BUDGET = .045
+PARTIAL_TIMEOUT = .030
+DISCOVERY_TIMEOUT = 1.5
 
 
 def open_serial(port):
@@ -54,7 +60,6 @@ class SerialWorker:
         self.port = port
         self.core = Session(motion_enabled)
         self.lock = threading.RLock()
-        self.wake = threading.Event()
         self.quit = threading.Event()
         self.thread = None
         self.tx_count = self.invalid_lines = self.reconnects = 0
@@ -66,21 +71,16 @@ class SerialWorker:
 
     def submit(self, client, packet):
         with self.lock:
-            result = self.core.submit(client, packet, time.monotonic())
-        self.wake.set()
-        return result
+            return self.core.submit(client, packet, time.monotonic())
 
     def stop(self, reason, client=None):
         with self.lock:
-            accepted = self.core.stop(reason, client)
-        self.wake.set()
-        return accepted
+            return self.core.stop(reason, client)
 
     def disconnect_client(self, client):
         with self.lock:
             if self.core.owner == client:
                 self.core.stop("operator disconnected", client)
-        self.wake.set()
 
     def snapshot(self):
         with self.lock:
@@ -89,16 +89,14 @@ class SerialWorker:
 
     def close(self):
         self.stop("service stopping")
-        # The worker attempts a STOP request/confirmation without interrupting
-        # an outstanding RS485 exchange. If transport failed, H7 owns timeout.
-        deadline = time.monotonic() + .2
+        # Give the board two direct polls to accept and acknowledge neutral.
+        deadline = time.monotonic() + REPORT_TTL
         while self.thread and self.thread.is_alive() and time.monotonic() < deadline:
             state = self.snapshot()
             if not state["connected"] or state["stop_confirmed"]:
                 break
             self.quit.wait(.005)
         self.quit.set()
-        self.wake.set()
         if self.thread:
             self.thread.join(2)
 
@@ -109,12 +107,13 @@ class SerialWorker:
         while not self.quit.is_set():
             handle = None
             retry_delay = .5
+            port = None if automatic else self.port
             try:
-                port = self.port
                 if automatic:
                     if not candidates:
                         now = time.monotonic()
-                        candidates = [p for p in ch340_candidates() if defer_until.get(p, 0) <= now]
+                        candidates = [candidate for candidate in ch340_candidates()
+                                      if defer_until.get(candidate, 0) <= now]
                     if not candidates:
                         raise FileNotFoundError("waiting for an H7 adapter")
                     port = candidates.pop(0)
@@ -124,24 +123,15 @@ class SerialWorker:
                     if not automatic or (isinstance(error, OSError) and
                                          error.errno not in (errno.EBUSY, errno.EAGAIN, errno.ENOENT)):
                         raise
-                    defer_until[port] = time.monotonic() + 2.0
                     raise FileNotFoundError("no free H7 candidate")
-                if automatic and select.select([handle], [], [], 1.5)[0]:
-                    # H7 only replies to a request. A streaming device (e.g.
-                    # GNSS) must be released before sending even discovery/STOP.
-                    defer_until[port] = time.monotonic() + 5.0
-                    raise FileNotFoundError("unsolicited serial data")
-                if self.quit.is_set():
-                    break
-                with self.lock:
-                    self.core.opened()
-                    self.reconnects += 1
-                logging.getLogger(__name__).info("H7 serial connected: %s", port)
-                self._exchange(handle)
+                self._exchange(handle, port)
             except Exception as error:
                 if isinstance(error, FileNotFoundError):
+                    if automatic and port is not None:
+                        # Allow the sensor's own service to claim this port.
+                        defer_until[port] = time.monotonic() + 5.
+                    retry_delay = 0. if candidates else 1.
                     reason = "waiting for H7 serial device: " + str(self.port)
-                    retry_delay = 1.
                 else:
                     reason = f"{type(error).__name__}: {error}"
                 with self.lock:
@@ -163,47 +153,50 @@ class SerialWorker:
                     handle.close()
             self.quit.wait(retry_delay)
 
-    def _exchange(self, handle):
-        buffer = bytearray()
-        last_rx = time.monotonic()
-        next_tx = last_rx + BUS_QUIET
-        last_generation = self.core.generation
+    def _exchange(self, handle, port):
+        stream = PollStream()
+        last_read = time.monotonic()
+        last_byte = last_read
+        deadline = last_read + DISCOVERY_TIMEOUT
+        verified = False
         while not self.quit.is_set():
-            self.wake.clear()
-            data = handle.read(256)
+            # Polling frequently also expires GUI intent during a silent bus.
+            readable = select.select([handle], [], [], .015)[0]
             now = time.monotonic()
-            if data:
-                last_rx = now
-                buffer.extend(data)
-                if len(buffer) > 256:
-                    raise ValueError("H7 reply too long")
-                if b"\n" in buffer:
-                    line, _, remainder = buffer.partition(b"\n")
-                    if remainder:
-                        raise ValueError("multiple or trailing H7 replies")
-                    buffer.clear()
-                    try:
-                        report = decode_report(bytes(line) + b"\n")
-                        with self.lock:
-                            self.core.receive(report, now)
-                    except ValueError:
-                        self.invalid_lines += 1
-                        raise
+            if now >= deadline:
+                if verified:
+                    raise TimeoutError("H7 direct poll timeout")
+                raise FileNotFoundError("no underwater V4 poll")
+            wait_started = last_read
+            delayed = now - wait_started >= HOST_BUDGET
+            last_read = now
             with self.lock:
-                now = time.monotonic()
                 self.core.tick(now)
-                if self.core.pending and now - self.core.pending[4] >= REPLY_TIMEOUT:
-                    raise TimeoutError("H7 reply timeout")
-                if self.core.generation != last_generation:
-                    last_generation = self.core.generation
-                    next_tx = min(next_tx, now)  # Priority STOP, after reply + bus quiet.
-                if (self.core.pending is None and not buffer and now >= next_tx
-                        and now - last_rx >= BUS_QUIET):
-                    packet = self.core.request(now)
-                    # Select and write under the same lock. A concurrent STOP
-                    # cannot leave a previously extracted motion queued to send.
-                    if os.write(handle.fileno(), packet) != len(packet):
-                        raise OSError("partial H7 command write")
-                    self.tx_count += 1
-                    next_tx = now + PERIOD
-            self.wake.wait(.003)
+            if not readable:
+                continue
+            data = handle.read(4096)
+            if now - last_byte > PARTIAL_TIMEOUT:
+                stream.buffer.clear()
+            last_byte = now
+            polls = stream.feed(data)
+            with self.lock:
+                self.invalid_lines += stream.errors
+                stream.errors = 0
+                # A later frame, noise, queued TX or a scheduling stall can put
+                # us outside the board's 75 ms slot. Wait for its next grant.
+                if (len(polls) != 1 or not stream.ends_with_poll or delayed
+                        or handle.in_waiting or handle.out_waiting):
+                    continue
+                if not verified:
+                    self.core.opened()
+                    self.reconnects += 1
+                    verified = True
+                    logging.getLogger(__name__).info("H7 V4 %s on %s", polls[0].model, port)
+                now_tx = time.monotonic()
+                if now_tx - wait_started >= HOST_BUDGET or not self.core.receive(polls[0], now):
+                    continue
+                packet = self.core.reply(now_tx)
+                if os.write(handle.fileno(), packet) != len(packet):
+                    raise OSError("partial H7 direct reply")
+                self.tx_count += 1
+                deadline = now + REPORT_TTL

@@ -6,7 +6,7 @@
 
 ## 1. 项目组成与依赖
 
-项目包含 ROS 2 Humble 水面清洗系统与独立 H7 水下手动控制：同一 Nano 执行两条控制链，Windows Qt App 通过两个 WebSocket 连接同时操作两台，不需要 ROS。底层固件本地位于 `under/F103firmware`、`under/H7firmware`；`under/` 与 `maps/` 不纳入 Git，克隆后需另行准备。
+项目包含 ROS 2 Humble 水面清洗系统与独立 H7 水下手动控制：同一 Nano 执行两条控制链，Windows Qt App 通过两个 WebSocket 连接同时操作两台，不需要 ROS。底层固件本地位于 `under/F103firmware`、`under/black/H7_under`、`under/blue/H7_under_blue`；`under/` 与 `maps/` 不纳入 Git，克隆后需另行准备。
 
 | 包或目录 | 主要代码 | 职责 |
 |---|---|---|
@@ -44,7 +44,7 @@ flowchart LR
     N --> C
     APP[Qt App] <-->|WebSocket 8765| G[水面操作员网关]
     APP <-->|WebSocket 8766| U[under_control]
-    U <-->|USB 转 RS485| H7[水下 H7 V6]
+    U <-->|USB 转 RS485| H7[水下 H7 V4]
     G -->|任务服务| C
     G -->|初始位姿服务| LOC
     G -->|手动租约与命令| B[串口桥]
@@ -58,9 +58,9 @@ Nano 的雷达和 RTK 分别由 `pavo2-scan.service`、`f1-rtk.service` 开机�
 
 图中的网关任务服务调用与初始位姿调用分别进入控制器和定位管理器。IMU 由桥发布，但当前建图和固定地图定位均不融合 IMU 或轮速。TF 链为 `map → odom → base_link → pavo2s_frame`；雷达静态安装参数来自 `f1_mapping_bringup/config/lidar_planar.yaml`。建图 Lua 的跟踪帧为 `pavo2s_frame`，纯定位 Lua 的跟踪帧为 `base_link`，对外船体位姿都使用 `map → base_link`。
 
-水下仅需要前后与转向手动控制，网关和串口桥合并在 `under_control` 进程中，无须接入 ROS 话题、地图或任务租约。`server.py` 处理 `under-operator-v1`，`session.py` 负责控制权、代次和停止握手，`serial_worker.py` 独立检查输入期限并串行完成半双工请求/回包，`protocol.py` 对接 H7 V6。App 两个 worker 独立运行；水面自动任务锁、某一连接断线或过期仅影响对应设备。全局手动停止、窗口失焦和进入文本/数值编辑会清除两台手动意图，不能取消自动任务或覆盖 H7 遥控优先权。
+水下仅需要前后与转向手动控制，网关和串口桥合并在 `under_control` 进程中，无须接入 ROS 话题、地图或任务租约。`server.py` 处理 `under-operator-v1`，`session.py` 负责控制权、代次和停止握手，`serial_worker.py` 独立检查输入期限并串行完成半双工请求/回包，`protocol.py` 对接 H7 V4。App 两个 worker 独立运行；水面自动任务锁、某一连接断线或过期仅影响对应设备。全局手动停止、窗口失焦和进入文本/数值编辑会清除两台手动意图，不能取消自动任务或覆盖 H7 遥控优先权。
 
-水下 GUI 意图、服务输入与串口反馈新鲜度分别受 250 ms 门限约束，串口完整回包超时 150 ms；H7 自身看门狗为 300 ms。水面 App 的 800 ms 遥测门控不能套用于水下。各局部期限不等于任意端到端故障的统一停车时限，详细协议及验收边界见[水下服务说明](../under_control/README.md)。
+水下 GUI 意图、服务输入与串口反馈的新鲜度门限分别为 250 ms、250 ms 和 400 ms。H7 约每 160 ms 发出 05 单机轮询，Nano 在 75 ms 时隙内回复 06，固件主机命令看门狗为 400 ms。水面 App 的 800 ms 遥测门控不能套用于水下。各局部期限不等于任意端到端故障的统一停车时限，详细协议及验收边界见[水下服务说明](../under_control/README.md)。
 
 2026-11-11 起桥接使用 F103 v3，主电机输出为整数 0–100，固件按方向和电机组混控，CH06=`1050+9*p`、PWM 偏移=`4*p` μs。网关/Windows 通过 `continuous_drive_percent_v1` 与动态 `drive_output.available` 表示连续输出能力；实际使能还需新鲜且兼容的 CTRL、ACK、中性握手和租约。版本不匹配进入 `INCOMPATIBLE`，恢复后重新申请，旧动作不会恢复。RC v2 原始14通道独立进入诊断，不作为 Nano 控制输入；CTRL 保留目标 PWM 与接受 ACK 的语义。新 25% 输出比旧 25 档的 PWM 偏移小。纠偏、接近和换边保持新 25% 输出；沿墙前进辅助单独使用清洗速度映射值 0–50，复用既有 F103 v3 协议。
 
@@ -133,7 +133,7 @@ Windows App 仅绘制底图、实时船体位姿和实际任务轨迹。网关�
 
 ## 7. 验证和维护入口
 
-ROS 包通过 `CMakeLists.txt` 注册 pytest/GoogleTest，使用 `colcon test` 执行；Qt 与 `under_control` 测试分别运行，不由 colcon 收集。仓库现有测试包含纯逻辑、模拟 ROS 服务、localhost DDS、WebSocket 以及合成扫描的 Cartographer 集成。水面固件测试默认读取 `under/F103firmware`，可用 `F1_FIRMWARE_DIR` 指定同版本源码，见[部署测试说明](../DEPLOY_NANO.md#7-nano离线测试)。水下测试包含 H7 C 源码离线联测和 PTY 模拟拔插，依赖本地 `under/H7firmware` 与 gcc；测试命令、跳过条件及分阶段结果见[水下验证](../under_control/README.md#验证)。
+ROS 包通过 `CMakeLists.txt` 注册 pytest/GoogleTest，使用 `colcon test` 执行；Qt 与 `under_control` 测试分别运行，不由 colcon 收集。仓库现有测试包含纯逻辑、模拟 ROS 服务、localhost DDS、WebSocket 以及合成扫描的 Cartographer 集成。水面固件测试默认读取 `under/F103firmware`，可用 `F1_FIRMWARE_DIR` 指定同版本源码，见[部署测试说明](../DEPLOY_NANO.md#7-nano离线测试)。水下测试包含 H7 C 源码离线联测和 PTY 模拟拔插，依赖本地 `under/black/H7_under`、`under/blue/H7_under_blue` 与 gcc；测试命令、跳过条件及分阶段结果见[水下验证](../under_control/README.md#验证)。
 
 以下为可按需执行的几何与任务逻辑检查命令；本次文档更新未重新运行它们：
 

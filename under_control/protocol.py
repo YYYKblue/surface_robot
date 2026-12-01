@@ -1,84 +1,117 @@
-"""H7 original-motor V6 wire contract, separate from the surface F103 codec."""
+"""Robot A: the standalone underwater H7 is the RS485 master (05/06)."""
 import binascii
 from dataclasses import dataclass
 import json
 import struct
 
 PROTOCOL = "under-operator-v1"
-DEVICE = "h7_under_original_v6"
+DEVICE = "h7_under_v4"
+VERSION = 0x42
 DIRECTIONS = ("STOP", "FORWARD", "REVERSE", "LEFT", "RIGHT")
 U32 = 0xffffffff
-RESULTS = {"WAIT_NANO", "WAIT_NEUTRAL", "OK", "LINK_LOST", "INVALID",
-           "RC_OK", "RC_WAIT_NEUTRAL", "RC_LINK_LOST", "RC_INVALID", "RC_DIR_CONFLICT"}
+MODELS = {1: "under_black", 2: "under_blue"}
+RESULTS = ("DISABLED", "WAIT_NEUTRAL", "OK", "RC", "LINK_LOST", "BAD_TARGET",
+           "INVALID", "STOPPED", "HEADING_FEEDBACK_FAULT")
+POLL_HEADER = bytes((0xa5, 0x5a, VERSION, 5, 2, 3, 40, 0))
+POLL_SIZE = 62
+
+
+def newer(value, previous):
+    return 0 < ((value - previous) & U32) < 0x80000000
+
+
+@dataclass(frozen=True)
+class Report:
+    boot: int
+    token: int
+    ms: int
+    model: str
+    epoch: int
+    ack_seq: int
+    flags: int
+    result: str
+    imu_frames: int
+    imu_age_ms: int
+    yaw_cd: int
+
+    @property
+    def source(self):
+        return "RC" if self.flags & 8 else "NANO"
+
+    @property
+    def armed(self):
+        return bool(self.flags & 4)
+
+    @property
+    def motor_ready(self):
+        return bool(self.flags & 2)
+
+
+def decode_report(wire):
+    if len(wire) != POLL_SIZE or not wire.startswith(POLL_HEADER):
+        raise ValueError("expected underwater direct poll")
+    if binascii.crc_hqx(wire[2:-2], 0xffff) != int.from_bytes(wire[-2:], "little"):
+        raise ValueError("H7 frame CRC")
+    boot, token, ms, node_boot, epoch, ack = struct.unpack_from("<6I", wire, 8)
+    imu_frames, imu_age, yaw_cd = struct.unpack_from("<IHh", wire, 32)
+    flags, result, reserved, caps, model, schema = struct.unpack_from("<HBBIBB", wire, 40)
+    if (not boot or boot != node_boot or not epoch or model not in MODELS or
+            caps != 7 or result >= len(RESULTS) or reserved or schema or
+            wire[56:58] != bytes(2) or wire[59]):
+        raise ValueError("invalid ordinary underwater node report")
+    return Report(boot, token, ms, MODELS[model], epoch, ack, flags, RESULTS[result],
+                  imu_frames, imu_age, yaw_cd)
+
+
+class PollStream:
+    """Recover a direct poll after noise, a split USB read, or a bad CRC."""
+    def __init__(self):
+        self.buffer = bytearray()
+        self.errors = 0
+        self.ends_with_poll = False
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        polls = []
+        self.ends_with_poll = False
+        while self.buffer:
+            offset = self.buffer.find(POLL_HEADER)
+            self.ends_with_poll = False
+            if offset < 0:
+                # Preserve only a prefix of the header crossing the read boundary.
+                for size in range(min(len(self.buffer), len(POLL_HEADER) - 1), 0, -1):
+                    if self.buffer.endswith(POLL_HEADER[:size]):
+                        del self.buffer[:-size]
+                        return polls
+                self.buffer.clear()
+                break
+            del self.buffer[:offset]
+            if len(self.buffer) < POLL_SIZE:
+                break
+            try:
+                polls.append(decode_report(self.buffer[:POLL_SIZE]))
+            except ValueError:
+                self.errors += 1
+                del self.buffer[0]
+            else:
+                del self.buffer[:POLL_SIZE]
+                self.ends_with_poll = True
+        return polls
+
+
+def encode_reply(report, host_boot, sequence, direction, speed, host_ms):
+    # A normal neutral command leaves the handheld remote in control.
+    payload = struct.pack("<IIIIBBB5x", report.boot, report.boot, report.epoch, sequence,
+                          1, DIRECTIONS.index(direction), speed) + bytes(24)
+    body = struct.pack("<BBBBHIII", VERSION, 6, 3, 2, len(payload),
+                       host_boot, report.token, host_ms) + payload
+    return b"\xa5\x5a" + body + struct.pack("<H", binascii.crc_hqx(body, 0xffff))
 
 
 def integer(value, low, high):
     if type(value) is not int or not low <= value <= high:
         raise ValueError("integer outside permitted range")
     return value
-
-
-def encode(epoch, sequence, direction="STOP", speed=0):
-    integer(epoch, 0, U32)
-    integer(sequence, 0, U32)
-    integer(speed, 0, 100)
-    if direction not in DIRECTIONS or (epoch == 0 and (direction != "STOP" or speed)):
-        raise ValueError("invalid direction or discovery command")
-    if direction == "STOP" or speed == 0:
-        direction, speed = "STOP", 0
-    body = struct.pack("<BBIIBB", 6, 2, epoch, sequence, DIRECTIONS.index(direction), speed)
-    return b"\xa5\x5a" + body + struct.pack("<H", binascii.crc_hqx(body, 0xffff))
-
-
-@dataclass(frozen=True)
-class Report:
-    ms: int
-    epoch: int
-    have_seq: bool
-    ack_seq: int
-    result: str
-    armed: bool
-    direction: str
-    speed_percent: int
-    current: tuple
-    goal: tuple
-    ramp_ms: int
-
-    @property
-    def source(self):
-        return "RC" if self.result.startswith("RC_") else "NANO"
-
-    @property
-    def neutral(self):
-        return (self.direction == "STOP" and self.speed_percent == 0
-                and self.current == self.goal == (1500, 1500, 1500))
-
-
-def decode_report(line):
-    if not isinstance(line, bytes) or len(line) > 256 or not line.endswith(b"\r\n"):
-        raise ValueError("invalid H7 line framing")
-    body, check = line[:-2].rsplit(b"*", 1)
-    checksum = 0
-    for byte in body:
-        checksum ^= byte
-    if len(check) != 2 or int(check, 16) != checksum:
-        raise ValueError("H7 XOR mismatch")
-    fields = body.decode("ascii").split(",")
-    if len(fields) != 17 or fields[:2] != ["UNDER", "6"]:
-        raise ValueError("expected UNDER V6 with 17 fields")
-
-    def number(index, low=0, high=U32):
-        text = fields[index]
-        if not text.isascii() or not text.isdecimal():
-            raise ValueError("invalid H7 integer")
-        return integer(int(text), low, high)
-
-    if fields[6] not in RESULTS or fields[8] not in DIRECTIONS:
-        raise ValueError("invalid H7 result or direction")
-    return Report(number(2), number(3, 1), bool(number(4, 0, 1)), number(5),
-                  fields[6], bool(number(7, 0, 1)), fields[8], number(9, 0, 100),
-                  tuple(number(i, 1000, 2000) for i in range(10, 13)),
-                  tuple(number(i, 1000, 2000) for i in range(13, 16)), number(16, 300, 300))
 
 
 def _pairs(items):

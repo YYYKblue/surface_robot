@@ -22,7 +22,7 @@ except ImportError:
     from network_latency import LatencyLabel
 
 PROTOCOL = "under-operator-v1"
-DEVICE = "h7_under_original_v6"
+DEVICE = "h7_under_v4"
 ARROWS = {Qt.Key_Up: "FORWARD", Qt.Key_Down: "REVERSE",
           Qt.Key_Left: "LEFT", Qt.Key_Right: "RIGHT"}
 
@@ -45,12 +45,12 @@ class UnderwaterWorker(SocketWorker):
         self._receive(dict(type="hello", protocol=PROTOCOL, device=DEVICE,
                            session_id="under-mock", client_id="under-mock-client",
                            capabilities=["under_manual_v1"],
-                           drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=6)))
-        state = dict(connected=True, connection_id="under-mock-serial", control_generation=1,
+                           drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=0x42)))
+        state = dict(connected=True, connection_id="under-mock-serial", control_generation=1, model="under_black",
                      epoch=1, state="READY", available=True, source="NANO", owner=None,
                      armed=True, result="OK", reason="模拟就绪", last_stop_reason="",
                      report_age_sec=0., control_fresh=True, motion_enabled=True,
-                     firmware_protocol_version=6, direction="STOP", speed_percent=0,
+                     firmware_protocol_version=0x42, direction="STOP", speed_percent=0,
                      stop_confirmed=True)
         sequence = 0
         while not self.stop_requested.wait(.05):
@@ -137,7 +137,7 @@ class UnderwaterPanel(QFrame):
         self.stop_button.clicked.connect(lambda: self.stop("under_button")); box.addWidget(self.stop_button)
         self.feedback = QLabel("H7 回报：等待新鲜状态"); self.feedback.setWordWrap(True); box.addWidget(self.feedback)
         box.addStretch()
-        note = QLabel("前进时前滚刷随动；运动时顶升目标 40%。\n输出百分比不是实测速度。\n遥控接管时，App 停止不覆盖遥控输出，需遥控回中停车。")
+        note = QLabel("百分比表示行走目标幅度。\n遥控接管时，App 停止不覆盖遥控输出，需遥控回中停车。")
         note.setWordWrap(True); note.setObjectName("muted"); box.addWidget(note)
 
     def clear(self):
@@ -166,17 +166,20 @@ class UnderwaterPanel(QFrame):
             self.clear()
         self.refresh()
 
+    def report_is_fresh(self):
+        report_age = self.state.get("report_age_sec")
+        return (self.handshake and self.last_telemetry_at > 0
+                and self.state.get("control_fresh") is True
+                and type(report_age) in (int, float) and math.isfinite(report_age)
+                and 0 <= report_age and report_age + (time.monotonic() - self.last_telemetry_at) < .4)
+
     def block_reason(self):
-        now = time.monotonic()
         if not self.handshake:
             return "等待 H7 水下服务握手"
-        age = now - self.last_telemetry_at
-        if not self.last_telemetry_at or age >= .8:
+        if not self.last_telemetry_at or time.monotonic() - self.last_telemetry_at >= .8:
             return "水下遥测未收到或已过期"
         state = self.state
-        report_age = state.get("report_age_sec")
-        if (state.get("control_fresh") is not True or type(report_age) not in (int, float)
-                or not math.isfinite(report_age) or report_age < 0 or report_age + age >= .25):
+        if not self.report_is_fresh():
             return "H7 回报未收到或已过期"
         if state.get("source") == "RC":
             return "遥控器控制中；需遥控回中停车"
@@ -203,12 +206,12 @@ class UnderwaterPanel(QFrame):
                     self.window().setFocus(Qt.OtherFocusReason)
                 button.setEnabled(not locked)
         state = self.state
-        report_age = state.get("report_age_sec")
-        fresh = (self.last_telemetry_at and type(report_age) in (int, float)
-                 and math.isfinite(report_age) and report_age >= 0
-                 and report_age + time.monotonic() - self.last_telemetry_at < .25)
-        board = (f"{state.get('source', '—')} · {state.get('direction', '—')} · {state.get('speed_percent', '—')}%"
-                 if fresh else "等待新鲜状态")
+        board = "等待新鲜状态"
+        if self.report_is_fresh():
+            model = {"under_black": "黑色", "under_blue": "蓝色"}.get(state.get("model"), "未知机型")
+            board = f"{model} · {state.get('source')} · {state.get('result')}"
+            if state.get("direction") is not None and state.get("speed_percent") is not None:
+                board += f" · 已确认目标 {state['direction']} {state['speed_percent']}%"
         self.feedback.setText(f"App 请求：{self.direction} · {self.speed}%\nH7 回报：{board}")
 
     def tick(self):
@@ -284,7 +287,7 @@ class UnderwaterPanel(QFrame):
             self.clear()
             self.handshake = ("under_manual_v1" in packet.get("capabilities", []) and
                 all(type(output.get(k)) is int and output[k] == v for k, v in
-                    (("min", 0), ("max", 100), ("step", 1), ("firmware_protocol_version", 6))))
+                    (("min", 0), ("max", 100), ("step", 1), ("firmware_protocol_version", 0x42))))
             if self.handshake:
                 self.handshake = self.worker.activate_manual_session(packet["_connection_generation"])
             self.client_id, self.session_id = packet.get("client_id"), packet.get("session_id")
@@ -300,7 +303,7 @@ class UnderwaterPanel(QFrame):
             state = packet.get("state")
             if not isinstance(state, dict):
                 return
-            identity = tuple(state.get(k) for k in ("connection_id", "control_generation", "epoch", "source"))
+            identity = tuple(state.get(k) for k in ("connection_id", "control_generation", "model", "boot_id", "epoch", "source"))
             if self.identity is not None and self.identity != identity:
                 self.clear()
             self.identity = identity

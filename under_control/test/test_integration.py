@@ -20,6 +20,7 @@ from under_control.server import Server
 @pytest.fixture
 def board(h7):
     master, slave = pty.openpty()
+    tty.setraw(slave)
     port = os.ttyname(slave)
     os.close(slave)
     done = threading.Event()
@@ -36,8 +37,8 @@ def board(h7):
                         buffer.extend(os.read(master, 1024))
                     except OSError:
                         pass  # Board time/watchdog must advance even with no slave open.
-                    while len(buffer) >= 16:
-                        frame = bytes(buffer[:16]); del buffer[:16]
+                    while len(buffer) >= 70:
+                        frame = bytes(buffer[:70]); del buffer[:70]
                         state["frames"].append((time.monotonic(), frame))
                         h7.test_feed(frame, len(frame), now)
                 h7.test_tick(now)
@@ -69,18 +70,21 @@ async def send(ws, op, **fields):
     await ws.send(json.dumps(dict(protocol=PROTOCOL, device=DEVICE, op=op, **fields)))
 
 
-def test_auto_ch340_skips_stream_without_transmitting_then_finds_h7(board, monkeypatch):
+@pytest.mark.parametrize("sensor_output", [b"$GNGGA,,,,,,0,00,,,,,,,*78\r\n", b""],
+                         ids=["gnss", "silent-water-adapter"])
+def test_auto_ch340_skips_other_sensor_without_transmitting_then_finds_h7(board, monkeypatch, sensor_output):
     master, slave = pty.openpty()
     tty.setraw(slave)
-    gnss = os.ttyname(slave)
+    sensor = os.ttyname(slave)
     os.close(slave)
-    monkeypatch.setattr("under_control.serial_worker.ch340_candidates", lambda: [gnss, board["port"]])
+    monkeypatch.setattr("under_control.serial_worker.ch340_candidates", lambda: [sensor, board["port"]])
     worker = SerialWorker("auto_ch340", motion_enabled=False)
     try:
         worker.start()
         deadline = time.monotonic() + 7
         while time.monotonic() < deadline and not worker.snapshot()["stop_confirmed"]:
-            os.write(master, b"$GNGGA,,,,,,0,00,,,,,,,*78\r\n")
+            if sensor_output:
+                os.write(master, sensor_output)
             time.sleep(.03)
             if select.select([master], [], [], 0)[0]:
                 try:
@@ -88,7 +92,7 @@ def test_auto_ch340_skips_stream_without_transmitting_then_finds_h7(board, monke
                 except OSError as error:  # A PTY with no open slave reports EIO.
                     assert error.errno == errno.EIO
                     continue
-                assert not data, "H7 transmitted to the streaming GNSS candidate"
+                assert not data, "H7 transmitted to a different sensor"
         assert board["frames"] and worker.snapshot()["stop_confirmed"]
         assert board["output"] == (0, 0, 0, 0)
     finally:
@@ -119,7 +123,7 @@ def test_network_to_real_h7_input_timeout_ownership_and_no_replay(board):
                                speed_percent=60, control_generation=generation)
                     await asyncio.sleep(.05)
                 assert worker.snapshot()["owner"] == hello["client_id"]
-                assert board["output"][0] > 0 and board["output"][3] > 0
+                assert board["output"][0] > 0 and board["output"][2] > 0
                 # Another client cannot stop or renew this owner's command.
                 async with websockets.connect(f"ws://127.0.0.1:{port}") as other:
                     await send(other, "hello", version=1)
@@ -135,12 +139,13 @@ def test_network_to_real_h7_input_timeout_ownership_and_no_replay(board):
                 await asyncio.sleep(.12)
                 assert board["output"] == (0, 0, 0, 0)
                 # A fresh generation and new operation can run again.
+                await wait_for(lambda: worker.snapshot()["available"])
                 await send(ws, "manual_input", seq=101, direction="LEFT", speed_percent=40,
                            control_generation=worker.snapshot()["control_generation"])
                 await wait_for(lambda: worker.snapshot()["owner"] == hello["client_id"])
             await wait_for(lambda: worker.snapshot()["owner"] is None)
             await wait_for(lambda: board["output"] == (0, 0, 0, 0))
-            assert all(len(frame) == 16 for _, frame in board["frames"])
+            assert all(len(frame) == 70 for _, frame in board["frames"])
         finally:
             await server.close()
             await asyncio.to_thread(worker.close)
@@ -165,7 +170,7 @@ def test_lost_h7_replies_stop_and_do_not_continue_renewing_motion(board):
             assert not worker.submit("test", dict(direction="FORWARD", speed_percent=60,
                 control_generation=generation))[0]
             await wait_for(lambda: board["output"] == (0, 0, 0, 0))
-            assert sum(1 for at, frame in board["frames"] if at > dropped_at and frame[12]) <= 1
+            assert sum(1 for at, frame in board["frames"] if at > dropped_at and frame[37]) <= 1
             board["drop_replies"] = False
             await wait_for(lambda: worker.snapshot()["available"])
             assert not worker.submit("test", dict(direction="FORWARD", speed_percent=60,

@@ -4,7 +4,7 @@ from contextlib import suppress
 import json
 import uuid
 
-from .protocol import DEVICE, PROTOCOL, decode_request
+from .protocol import DEVICE, PROTOCOL, VERSION, decode_request
 
 
 class Server:
@@ -28,7 +28,7 @@ class Server:
         return dict(type="hello", protocol=PROTOCOL, device=DEVICE,
                     session_id=self.session_id, client_id=client,
                     capabilities=["under_manual_v1"], telemetry_hz=10,
-                    drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=6))
+                    drive_output=dict(min=0, max=100, step=1, firmware_protocol_version=VERSION))
 
     async def handler(self, ws, *args):
         from websockets.exceptions import ConnectionClosed
