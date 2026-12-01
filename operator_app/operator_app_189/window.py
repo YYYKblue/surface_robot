@@ -16,6 +16,7 @@ except ImportError:
 
 try:
     from .camera import CameraPanel
+    from .camera_address import usb_camera_url
     from .map_canvas import MapCanvas
     from .transport import SocketWorker
     from .task_state import PHASES, TASK_NAMES, blocker_text
@@ -25,6 +26,7 @@ try:
     from .network_latency import LatencyLabel
 except ImportError:
     from camera import CameraPanel
+    from camera_address import usb_camera_url
     from map_canvas import MapCanvas
     from transport import SocketWorker
     from task_state import PHASES, TASK_NAMES, blocker_text
@@ -134,6 +136,11 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         map_layout.addWidget(self.wall_distance)
         self.track_status = QLabel("轨迹：等待任务数据")
         self.track_status.setWordWrap(True); map_layout.addWidget(self.track_status)
+        self.usb_camera = CameraPanel("Nano USB 摄像头", usb_camera_url(self.worker.url))
+        self.usb_camera.address.setReadOnly(True)
+        self.usb_camera.address.setFocusPolicy(Qt.NoFocus)
+        self.usb_camera.video.setMaximumHeight(240)
+        map_layout.addWidget(self.usb_camera)
         body.addWidget(map_card, 3)
         self.canvas.initial_pose_selected.connect(self._pose_selected)
         self.canvas.map_changed.connect(self._map_changed)
@@ -1270,11 +1277,12 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
                 self.under_panel.shutdown()
             self.worker.close()
             self.worker.wait(1000)
-            if self.camera.stream is not None:
-                self.setEnabled(False)
-                self.camera.stopped.connect(self.close)
-                self.camera.stop()
-        if self.camera.stream is not None:
+            for camera in (self.camera, self.usb_camera):
+                if camera.stream is not None:
+                    self.setEnabled(False)
+                    camera.stopped.connect(self.close)
+                    camera.stop()
+        if self.camera.stream is not None or self.usb_camera.stream is not None:
             event.ignore()
         else:
             event.accept()

@@ -1,4 +1,4 @@
-"""G11 video panel; RTSP playback runs independently of the robot controls."""
+"""Camera video panel; RTSP playback runs independently of the robot controls."""
 import time
 
 try:
@@ -21,11 +21,11 @@ except ImportError:
 class CameraPanel(QFrame):
     stopped = Signal()
 
-    def __init__(self):
+    def __init__(self, title="前向摄像头", address=DEFAULT_URL):
         super().__init__()
         self.setObjectName("card")
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("前向摄像头"))
+        layout.addWidget(QLabel(title))
         self.video = QLabel()
         self.video.setAlignment(Qt.AlignCenter)
         self.video.setMinimumHeight(125)
@@ -33,7 +33,7 @@ class CameraPanel(QFrame):
         self.video.setStyleSheet("background: black")
         layout.addWidget(self.video)
         self.video.hide()
-        self.address = QLineEdit(DEFAULT_URL)
+        self.address = QLineEdit(address)
         layout.addWidget(self.address)
         self.status = QLabel()
         self.status.setWordWrap(True)

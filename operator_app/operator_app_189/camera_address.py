@@ -5,6 +5,15 @@ from urllib.parse import urlsplit
 DEFAULT_URL = "rtsp://192.168.1.84:8554/stream=0"
 
 
+def usb_camera_url(control_url):
+    host = urlsplit(control_url if "://" in control_url else "//" + control_url).hostname
+    if not host:
+        raise ValueError("机器人地址缺少主机名。")
+    if ":" in host:
+        host = f"[{host}]"
+    return f"rtsp://{host}:8554/usb"
+
+
 def normalize_address(value: str) -> str:
     value = value.strip()
     if not value:
