@@ -90,7 +90,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
 
     def _build(self):
         self.setStyleSheet("""
-        QWidget { font-family: 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#172c3d; }
+        QWidget { font-family: 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#172c3d; }
         QMainWindow, QWidget { background:#f2f5f7; }
         QFrame#card { background:#ffffff; border:1px solid #dde5ea; border-radius:12px; }
         QPushButton { background:#ffffff; border:1px solid #d5e0e5; border-radius:7px; padding:8px 14px; min-height:22px; }
@@ -147,18 +147,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         mapping = QScrollArea(); mapping.setWidgetResizable(True); mapping.setFrameShape(QFrame.NoFrame)
         mapping.setWidget(mapping_content); tabs.addTab(mapping, "建图与选图")
         self._build_diagnostics(tabs)
-        water = QWidget()
-        water_layout = QVBoxLayout(water)
-        self.water_readings = {}
-        for key, name in (("ph", "pH"), ("ec", "电导率"), ("chlorine", "余氯"), ("turbidity", "浊度")):
-            water_layout.addWidget(QLabel(name))
-            label = QLabel("等待水质数据")
-            label.setWordWrap(True)
-            self.water_readings[key] = label
-            water_layout.addWidget(label)
-            water_layout.addSpacing(8)
-        water_layout.addStretch()
-        tabs.addTab(water, "水质")
+        tabs.addTab(self._build_water(), "水质")
         if self.under_url:
             self.under_panel = UnderwaterPanel(self.under_url, mock=self.under_mock,
                                               log=self._log, parent=self)
@@ -166,34 +155,110 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         camera = QFrame(); camera.setObjectName("card"); camera_layout = QVBoxLayout(camera); camera_layout.addWidget(QLabel("前向摄像头")); camera_label = QLabel("摄像头画面预留\n接入 WebRTC 后显示"); camera_label.setAlignment(Qt.AlignCenter); camera_label.setMinimumHeight(125); camera_label.setStyleSheet("background:#172a39;color:#a9bdc9;border-radius:8px;"); camera_layout.addWidget(camera_label); side_layout.addWidget(camera)
         self.status_bar = QLabel("等待网关状态"); self.status_bar.setObjectName("muted"); layout.addWidget(self.status_bar)
 
+    def _build_water(self):
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        page.setWidget(content)
+        page.setStyleSheet("""
+            QLabel { background: transparent; }
+            QFrame#waterHeader { background: #183e49; border-radius: 10px; }
+            QLabel#waterTitle { color: #ffffff; font-size: 18px; font-weight: 600; }
+            QLabel#waterSummary { color: #bde5dc; font-size: 12px; }
+            QFrame#waterCard { background: white; border: 1px solid #d8e4e6; border-radius: 10px; }
+            QLabel#waterName { color: #435e68; font-size: 13px; font-weight: 600; }
+            QLabel#waterValue { color: #164c51; font-size: 23px; font-weight: 600; }
+            QLabel#waterValue[state="waiting"] { color: #637681; font-size: 15px; }
+            QLabel#waterValue[state="attention"] { color: #98551c; font-size: 15px; }
+            QLabel#waterDetail { color: #536e78; font-size: 12px; }
+        """)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(5, 8, 5, 8)
+        layout.setSpacing(8)
+        header = QFrame()
+        header.setObjectName("waterHeader")
+        top = QHBoxLayout(header)
+        top.setContentsMargins(13, 10, 13, 10)
+        title = QLabel("水质监测")
+        title.setObjectName("waterTitle")
+        top.addWidget(title)
+        self.water_summary = QLabel("等待遥测")
+        self.water_summary.setObjectName("waterSummary")
+        top.addWidget(self.water_summary, 1, Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(header)
+
+        self.water_readings = {}
+        self.water_details = {}
+        for key, name in (("ph", "酸碱度 pH"), ("ec", "电导率"), ("chlorine", "余氯"), ("turbidity", "浊度")):
+            card = QFrame()
+            card.setObjectName("waterCard")
+            box = QVBoxLayout(card)
+            box.setContentsMargins(14, 8, 14, 9)
+            box.setSpacing(2)
+            heading = QLabel(name)
+            heading.setObjectName("waterName")
+            box.addWidget(heading)
+            value = QLabel("等待水质数据")
+            value.setObjectName("waterValue")
+            value.setProperty("state", "waiting")
+            value.setWordWrap(True)
+            box.addWidget(value)
+            self.water_readings[key] = value
+            detail = QLabel()
+            detail.setObjectName("waterDetail")
+            detail.setWordWrap(True)
+            box.addWidget(detail)
+            detail.hide()
+            self.water_details[key] = detail
+            layout.addWidget(card)
+        layout.addStretch()
+        return page
+
     def _refresh_water(self, packet, fresh):
-        readings = packet.get("water_quality", {})
+        readings = packet.get("water_quality")
         statuses = {"offline": "设备离线或无应答", "unconfigured": "待配置串口或地址",
                     "config_error": "地址或波特率配置错误", "protocol_error": "通讯帧异常",
                     "stale": "采样已过期"}
         formats = {"ph": (2, ""), "ec": (1, " μS/cm"), "chlorine": (2, " mg/L"),
                    "turbidity": (2, " NTU")}
+        valid = 0
         for key, label in self.water_readings.items():
-            entry = readings.get(key, {}) if isinstance(readings, dict) else {}
-            status = entry.get("status") if isinstance(entry, dict) else None
-            if fresh and status in ("ok", "range_required"):
-                digits, unit = formats[key]
-                parts = []
+            entry = readings.get(key) if fresh and isinstance(readings, dict) else None
+            if not isinstance(entry, dict):
+                entry = {}
+            status = entry.get("status")
+            text = "等待水质数据" if fresh else "无实时遥测"
+            state = "waiting"
+            parts = []
+            if status in ("ok", "range_required"):
                 value = entry.get("value")
                 if status == "range_required":
-                    parts.append("待确认电极常数" if key == "ec" else "待确认量程")
+                    text = "待确认电极常数" if key == "ec" else "待确认量程"
+                    state = "attention"
                 elif type(value) in (int, float) and math.isfinite(value):
-                    parts.append(f"{value:.{digits}f}{unit}")
+                    digits, unit = formats[key]
+                    text = f"{value:.{digits}f}{unit}"
+                    state = "ok"
+                    valid += 1
                 for field, name, precision, unit in (("temperature_c", "温度", 1, "°C"),
                         ("salinity_ppm", "盐度", 0, "ppm"), ("tds_ppm", "TDS", 0, "ppm")):
                     number = entry.get(field)
                     if type(number) in (int, float) and math.isfinite(number):
                         parts.append(f"{name} {number:.{precision}f} {unit}")
-                text = "　".join(parts) or "等待水质数据"
-            else:
-                text = statuses.get(status, "等待水质数据") if fresh else "无实时遥测"
+            elif isinstance(status, str) and status in statuses:
+                text = statuses[status]
+                state = "attention"
             label.setText(text)
-            label.setToolTip(str(entry.get("detail", "")) if fresh and isinstance(entry, dict) else "")
+            if label.property("state") != state:
+                label.setProperty("state", state)
+                label.style().unpolish(label)
+                label.style().polish(label)
+            label.parentWidget().setToolTip(str(entry.get("detail", "")))
+            detail = self.water_details[key]
+            detail.setText("   ·   ".join(parts))
+            detail.setVisible(bool(parts))
+        self.water_summary.setText(f"有效读数  {valid} / {len(formats)}" if fresh else "无实时遥测")
 
     def _build_manual(self, parent):
         box = QVBoxLayout(parent); box.setContentsMargins(4, 8, 4, 8)

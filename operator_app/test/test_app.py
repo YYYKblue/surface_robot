@@ -876,13 +876,17 @@ def test_water_tab_reports_range_disconnect_and_expiry(app):
             "ec": dict(status="range_required", temperature_c=26.5, tds_ppm=0),
             "ph": dict(status="offline"), "turbidity": dict(status="stale")}
         window._refresh_controls()
-        assert window.water_readings["ec"].text() == "待确认电极常数　温度 26.5 °C　TDS 0 ppm"
+        assert window.water_readings["ec"].text() == "待确认电极常数"
+        assert "温度 26.5 °C" in window.water_details["ec"].text()
+        assert "TDS 0 ppm" in window.water_details["ec"].text()
+        assert "0 / 4" in window.water_summary.text()
         assert "离线" in window.water_readings["ph"].text()
         assert "过期" in window.water_readings["turbidity"].text()
         assert window.water_readings["chlorine"].text() == "等待水质数据"
         window.last_telemetry_at -= 2
         window._refresh_controls()
         assert all(label.text() == "无实时遥测" for label in window.water_readings.values())
+        assert all(label.isHidden() for label in window.water_details.values())
     finally:
         window.close()
 

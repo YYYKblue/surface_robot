@@ -95,7 +95,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
 
     def _build(self):
         self.setStyleSheet("""
-        QWidget { font-family: 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#172c3d; }
+        QWidget { font-family: 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#172c3d; }
         QMainWindow, QWidget { background:#f2f5f7; }
         QFrame#card { background:#ffffff; border:1px solid #dde5ea; border-radius:12px; }
         QPushButton { background:#ffffff; border:1px solid #d5e0e5; border-radius:7px; padding:8px 14px; min-height:22px; }
@@ -133,14 +133,18 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.canvas = MapCanvas(); map_layout.addWidget(self.canvas, 1)
         self.wall_distance = QLabel("船体中心距左墙：无有效观测")
         self.wall_distance.setToolTip("base_link 原点到雷达拟合左墙线的垂直距离；不是滚刷间隙或任意最近障碍物距离")
-        map_layout.addWidget(self.wall_distance)
         self.track_status = QLabel("轨迹：等待任务数据")
-        self.track_status.setWordWrap(True); map_layout.addWidget(self.track_status)
-        self.usb_camera = CameraPanel("Nano USB 摄像头", usb_camera_url(self.worker.url))
-        self.usb_camera.address.setReadOnly(True)
-        self.usb_camera.address.setFocusPolicy(Qt.NoFocus)
-        self.usb_camera.video.setMaximumHeight(240)
-        map_layout.addWidget(self.usb_camera)
+        self.track_status.setWordWrap(True)
+        self.wall_distance.setWordWrap(True)
+        footer = QHBoxLayout()
+        self.usb_camera = CameraPanel("Nano USB 摄像头", usb_camera_url(self.worker.url), video_only=True)
+        footer.addWidget(self.usb_camera, 0, Qt.AlignLeft | Qt.AlignTop)
+        map_details = QVBoxLayout()
+        map_details.addWidget(self.wall_distance)
+        map_details.addWidget(self.track_status)
+        map_details.addStretch()
+        footer.addLayout(map_details, 1)
+        map_layout.addLayout(footer)
         body.addWidget(map_card, 3)
         self.canvas.initial_pose_selected.connect(self._pose_selected)
         self.canvas.map_changed.connect(self._map_changed)
