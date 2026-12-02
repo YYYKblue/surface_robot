@@ -10,6 +10,14 @@ except ImportError:
     from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
     from PyQt5.QtWidgets import QWidget
 
+try:
+    from .map_decoder import MAP_COLORS
+except ImportError:
+    from map_decoder import MAP_COLORS
+
+
+TRACK_COLOR = "#63d8aa"
+
 
 class MapCanvas(QWidget):
     initial_pose_selected = Signal(dict)
@@ -95,8 +103,8 @@ class MapCanvas(QWidget):
         actual = task.get("actual_track") or {}
         if (actual.get("segments") and actual.get("frame_id") == frame and actual.get("map_id") == task.get("map_id")
                 and actual.get("run_id") == task.get("run_id")):
-            return [(segment, "#00877e", False) for segment in actual.get("segments", [])]
-        return [(segment, "#00877e", False) for segment in self.survey]
+            return [(segment, TRACK_COLOR, False) for segment in actual.get("segments", [])]
+        return [(segment, TRACK_COLOR, False) for segment in self.survey]
 
     def _screen_tracks(self):
         actual = self.task_overlay.get("actual_track")
@@ -131,7 +139,7 @@ class MapCanvas(QWidget):
             return None
         pixels = bytes(2 if value > 50 else 1 if value >= 0 else 0 for value in data)
         image = QImage(pixels, width, height, width, QImage.Format_Indexed8).copy()
-        image.setColorTable([QColor(color).rgb() for color in ("#eef2f3", "#ffffff", "#536875")])
+        image.setColorTable(MAP_COLORS)
         return image.mirrored(False, True)
 
     def _geometry(self):
@@ -242,7 +250,7 @@ class MapCanvas(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#e9eef1"))
+        painter.fillRect(self.rect(), QColor("#0f1c2a"))
         geometry = self._geometry()
         if geometry and self.map_image is not None:
             scale, ox, oy, width, height = geometry
@@ -260,9 +268,9 @@ class MapCanvas(QWidget):
                     self._plan_line = QPolygonF([self.map_to_screen(*point) for point in plan["points"]])
                     self._plan_key = key
                     self._plan_cache_owner = plan
-                painter.setPen(QPen(QColor("#3973ab"), 1, Qt.DashLine))
+                painter.setPen(QPen(QColor("#79bbf5"), 1, Qt.DashLine))
                 painter.drawPolyline(self._plan_line)
-            painter.setPen(QPen(QColor("#00877e"), 3))
+            painter.setPen(QPen(QColor(TRACK_COLOR), 3))
             for polyline in self._screen_tracks():
                 if len(polyline) > 1:
                     painter.drawPolyline(polyline)
@@ -270,8 +278,8 @@ class MapCanvas(QWidget):
                     painter.drawPoint(polyline[0])
             pose = self.telemetry.get("pose")
             if pose:
-                self._arrow(painter, pose, "#00877e")
+                self._arrow(painter, pose, TRACK_COLOR)
             if self.candidate:
-                self._arrow(painter, self.candidate, "#9553c6")
-        painter.setPen(QPen(QColor("#637783"), 1))
+                self._arrow(painter, self.candidate, "#ccabf2")
+        painter.setPen(QPen(QColor("#acc0cf"), 1))
         painter.drawText(28, 22, "绿色箭头：机器人位置 · 绿线：实际轨迹")

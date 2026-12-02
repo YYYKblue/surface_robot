@@ -17,6 +17,7 @@ except ImportError:
 
 from operator_app.map_canvas import MapCanvas
 from operator_app.transport import SocketWorker
+from operator_app.water_dashboard import TrendPlot
 from operator_app.window import OperatorWindow
 
 
@@ -870,25 +871,65 @@ def test_area_patrol_mock_preview_spacing_execution(app):
 def test_water_tab_reports_range_disconnect_and_expiry(app):
     window = OperatorWindow("unused", mock=True)
     try:
-        wait_until(lambda: "1000.0 μS/cm" in window.water_readings["ec"].text())
-        assert window.water_readings["chlorine"].text() == "0.65 mg/L"
+        dashboard = window.water_dashboard
+        cards = dashboard.cards
+        wait_until(lambda: cards["ec"].value.text() == "1000.0")
+        assert cards["ec"].unit.text() == "μS/cm"
+        assert cards["chlorine"].value.text() == "0.65"
+        assert cards["chlorine"].unit.text() == "mg/L"
+        assert cards["ph"].plot.value == 7.9
+        assert cards["ec"].plot.samples[-1][1] == 1000.
+        tabs = next(tabs for tabs in window.findChildren(QTabWidget) if tabs.indexOf(dashboard) >= 0)
+        assert tabs.tabText(tabs.indexOf(dashboard)) == "水质 Water"
+        assert cards["ec"].name.accessibleName() == "电导率 Conductivity"
+        assert dashboard.summary.text() == "4 / 4 项有效 · valid"
         window.telemetry["water_quality"] = {
             "ec": dict(status="range_required", temperature_c=26.5, tds_ppm=0),
             "ph": dict(status="offline"), "turbidity": dict(status="stale")}
         window._refresh_controls()
-        assert window.water_readings["ec"].text() == "待确认电极常数"
-        assert "温度 26.5 °C" in window.water_details["ec"].text()
-        assert "TDS 0 ppm" in window.water_details["ec"].text()
-        assert "0 / 4" in window.water_summary.text()
-        assert "离线" in window.water_readings["ph"].text()
-        assert "过期" in window.water_readings["turbidity"].text()
-        assert window.water_readings["chlorine"].text() == "等待水质数据"
+        detail = cards["ec"].detail.text().replace("\u00a0", " ").replace("\u2060", "")
+        assert "待确认电极常数\nConfirm cell constant" in detail
+        assert "温度 Temp. 26.5 °C" in detail
+        assert "TDS 0 ppm" in detail
+        assert not cards["ec"].plot.samples
+        assert cards["ph"].plot.value is None
+        assert dashboard.summary.text() == "0 / 4 项有效 · valid"
+        assert cards["ph"].detail.text() == "探头离线或无应答\nProbe offline or unresponsive"
+        assert cards["turbidity"].detail.text() == "采样已过期\nSample expired"
+        assert cards["chlorine"].detail.text() == "等待水质数据\nAwaiting probe data"
         window.last_telemetry_at -= 2
         window._refresh_controls()
-        assert all(label.text() == "无实时遥测" for label in window.water_readings.values())
-        assert all(label.isHidden() for label in window.water_details.values())
+        assert dashboard.summary.text() == "无实时遥测 · No live telemetry"
+        assert all(card.value.text() == "—" for card in cards.values())
+        assert all(card.detail.text() == "无实时遥测\nNo live telemetry" for card in cards.values())
     finally:
         window.close()
+
+
+def test_water_trend_fills_rightward_then_rolls(app):
+    plot = TrendPlot("#85c9f6")
+    plot.resize(128, 32)
+
+    def latest_x():
+        image = plot.grab().toImage()
+        return max(x for x in range(image.width()) for y in range(image.height())
+                   if image.pixelColor(x, y).name() == "#85c9f6") / image.width()
+
+    plot.set_reading(0., 100.)
+    assert latest_x() < .1
+    plot.set_reading(2., 130.)
+    assert .45 < latest_x() < .55
+    plot.set_reading(4., 160.)
+    assert latest_x() > .9
+    plot.set_reading(5., 161.)
+    assert latest_x() > .9
+    assert plot.samples[0] == (130, 2.)
+    plot.set_reading(6., 161.5)
+    assert plot.samples[-1] == (161, 6.)
+
+    plot.set_reading(None, 162.)
+    plot.set_reading(3., 163.)
+    assert latest_x() < .1
 
 
 def test_survey_track_outside_raster_stays_visible_and_resets_by_session(app, monkeypatch):

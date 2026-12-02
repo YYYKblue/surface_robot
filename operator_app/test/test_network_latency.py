@@ -112,16 +112,16 @@ def test_dual_ui_shows_independent_colors_and_never_unlocks_controls(monkeypatch
         panel.refresh()
         assert window.network_latency.property("latencyState") == "healthy"
         assert "25.0 ms" in window.network_latency.text()
-        assert "#16803c" in window.network_latency.styleSheet()
+        assert "#79dfa9" in window.network_latency.styleSheet()
         assert panel.network_latency.property("latencyState") == "acceptable"
         assert "150.0 ms" in panel.network_latency.text()
-        assert "#a66b00" in panel.network_latency.styleSheet()
+        assert "#ffd184" in panel.network_latency.styleSheet()
         assert window.manual_locked and panel.locked  # No telemetry/handshake.
         under.disconnect()
         panel.refresh()
         assert panel.network_latency.property("latencyState") == "disconnected"
         assert "150.0" not in panel.network_latency.text()
-        assert "#c62828" in panel.network_latency.styleSheet()
+        assert "#ff9b9c" in panel.network_latency.styleSheet()
         assert window.network_latency.property("latencyState") == "healthy"
     finally:
         window.close()

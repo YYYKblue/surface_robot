@@ -85,9 +85,9 @@ class NetworkLatency:
 
 
 class LatencyLabel(QLabel):
-    COLORS = dict(healthy="#16803c", acceptable="#a66b00", slow="#c62828",
-                  timeout="#c62828", stale="#c62828", disconnected="#c62828",
-                  waiting="#a66b00", mock="#687c8c")
+    COLORS = dict(healthy="#79dfa9", acceptable="#ffd184", slow="#ff9b9c",
+                  timeout="#ff9b9c", stale="#ff9b9c", disconnected="#ff9b9c",
+                  waiting="#ffd184", mock="#a4bbcc")
     TEXT = dict(healthy="健康", acceptable="可接受", slow="超时",
                 timeout="超时（≥250 ms 未回复）", stale="测量已过期",
                 disconnected="未连接", waiting="测量中…", mock="模拟模式")

@@ -10,6 +10,9 @@ except ImportError:
     from PyQt5.QtGui import QColor, QImage
 
 
+MAP_COLORS = [QColor(color).rgb() for color in ("#182737", "#293d4f", "#788ea0")]
+
+
 def prepare_map(packet, key="map"):
     mapping = packet.get(key)
     if mapping is None:
@@ -34,7 +37,7 @@ def prepare_map(packet, key="map"):
     else:
         raise ValueError("不支持的地图编码")
     image = QImage(pixels, width, height, width, QImage.Format_Indexed8).copy()
-    image.setColorTable([QColor(color).rgb() for color in ("#eef2f3", "#ffffff", "#536875")])
+    image.setColorTable(MAP_COLORS)
     result = dict(packet)
     result[key] = {k: v for k, v in mapping.items() if k not in ("data", "data_zlib_base64")}
     result["_map_image"] = image.mirrored(False, True)

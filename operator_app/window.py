@@ -5,11 +5,13 @@ import uuid
 from datetime import datetime
 try:
     from PySide6.QtCore import QEvent, QTimer, Qt
+    from PySide6.QtGui import QColor, QPalette
     from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout,
                                    QHBoxLayout, QLabel, QMainWindow, QPushButton,
                                    QSlider, QSpinBox, QDoubleSpinBox, QTabWidget, QVBoxLayout, QWidget, QScrollArea, QLineEdit, QAbstractSpinBox)
 except ImportError:
     from PyQt5.QtCore import QEvent, QTimer, Qt
+    from PyQt5.QtGui import QColor, QPalette
     from PyQt5.QtWidgets import (QApplication, QComboBox, QFrame, QGridLayout,
                                  QHBoxLayout, QLabel, QMainWindow, QPushButton,
                                  QSlider, QSpinBox, QDoubleSpinBox, QTabWidget, QVBoxLayout, QWidget, QScrollArea, QLineEdit, QAbstractSpinBox)
@@ -22,6 +24,7 @@ try:
     from .diagnostics import DiagnosticPanel
     from .underwater import UnderwaterPanel
     from .network_latency import LatencyLabel
+    from .water_dashboard import WaterDashboard
 except ImportError:
     from map_canvas import MapCanvas
     from transport import SocketWorker
@@ -30,6 +33,7 @@ except ImportError:
     from diagnostics import DiagnosticPanel
     from underwater import UnderwaterPanel
     from network_latency import LatencyLabel
+    from water_dashboard import WaterDashboard
 
 
 class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
@@ -89,23 +93,65 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.state_timer.start(100)
 
     def _build(self):
+        palette = self.palette()
+        for role, color in (
+            (QPalette.Window, "#0e1926"), (QPalette.Base, "#101e2c"),
+            (QPalette.AlternateBase, "#192a3a"), (QPalette.Button, "#1c3043"),
+            (QPalette.WindowText, "#dce8f1"), (QPalette.Text, "#dce8f1"),
+            (QPalette.ButtonText, "#dce8f1"), (QPalette.Highlight, "#2868a5"),
+            (QPalette.HighlightedText, "#ffffff"), (QPalette.ToolTipBase, "#24394c"),
+            (QPalette.ToolTipText, "#e7f1f8"),
+        ):
+            palette.setColor(role, QColor(color))
+        for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+            palette.setColor(QPalette.Disabled, role, QColor("#8297a9"))
+        self.setPalette(palette)
         self.setStyleSheet("""
-        QWidget { font-family: 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#172c3d; }
-        QMainWindow, QWidget { background:#f2f5f7; }
-        QFrame#card { background:#ffffff; border:1px solid #dde5ea; border-radius:12px; }
-        QPushButton { background:#ffffff; border:1px solid #d5e0e5; border-radius:7px; padding:8px 14px; min-height:22px; }
-        QPushButton:hover { border-color:#00877e; }
-        QPushButton:disabled { background:#e8edef; color:#8a989f; border-color:#e0e6e9; }
-        QPushButton#primary:disabled { background:#d9e5e4; color:#8a989f; }
-        QPushButton#stop { background:#c74343; color:#ffffff; font-weight:bold; min-width:140px; }
-        QPushButton#primary { background:#00877e; color:#ffffff; }
+        QWidget { font-family: 'Noto Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; color:#dce8f1; }
+        QMainWindow, QDialog { background:#0e1926; }
+        QFrame#card { background:#132130; border:1px solid #2a4054; border-radius:12px; }
+        QScrollArea, QWidget#qt_scrollarea_viewport { background:#132130; border:0; }
+        QScrollArea > QWidget#qt_scrollarea_viewport > QWidget,
+        QTabWidget, QTabBar, QWidget#qt_tabwidget_stackedwidget { background:#132130; }
+        QPushButton { background:#1c3043; border:1px solid #395269; border-radius:7px; padding:8px 14px; min-height:22px; }
+        QPushButton:hover, QPushButton:focus { border-color:#6eb6e6; }
+        QPushButton:pressed { background:#233e56; }
+        QPushButton:disabled, QPushButton#primary:disabled { background:#182635; color:#8297a9; border-color:#2a3d4f; }
+        QPushButton#stop { background:#ae3e4a; border-color:#c75a64; color:#ffffff; font-weight:bold; min-width:140px; }
+        QPushButton#stop:hover, QPushButton#stop:focus { background:#c74752; border-color:#e1838a; }
+        QPushButton#stop:pressed { background:#9c3440; }
+        QPushButton#primary { background:#137b72; color:#ffffff; }
+        QPushButton#primary:hover { background:#1a8b80; }
+        QPushButton:checked { background:#265b8e; color:#ffffff; border-color:#4687be; }
+        QPushButton:checked:hover { background:#2c699e; border-color:#6ba7d5; }
         QLabel#title { font-size:22px; font-weight:600; }
-        QLabel#muted { color:#687c8c; }
+        QLabel#muted { color:#a4bbcc; }
+        QLabel#cameraPlaceholder { background:#0e1926; color:#a4bbcc; border:1px solid #25394b; border-radius:8px; }
         QTabWidget::pane { border:0; }
-        QTabBar::tab { background:#eef2f4; border:1px solid #d5e0e5; border-bottom:0; border-radius:7px 7px 0 0; padding:10px 12px; }
-        QTabBar::tab:selected { background:#2f80ed; color:#ffffff; border-color:#2f80ed; font-weight:600; }
-        QPushButton:checked { background:#2f80ed; color:#ffffff; border-color:#2f80ed; }
-        QPushButton:checked:hover { background:#256dcc; border-color:#256dcc; }
+        QTabBar::tab { background:#1a2c3d; border:1px solid #30485d; border-bottom:0; border-radius:7px 7px 0 0; padding:10px 12px; }
+        QTabBar::tab:hover { background:#213a51; }
+        QTabBar::tab:selected { background:#255b8a; color:#ffffff; border-color:#4687be; font-weight:600; }
+        QTabBar QToolButton { background:#6487a3; border:0; }
+        QTabBar QToolButton:hover { background:#8eacc2; }
+        QTabBar QToolButton:disabled { background:#253c50; }
+        QLineEdit, QAbstractSpinBox, QComboBox, QPlainTextEdit {
+            background:#0e1c29; border:1px solid #3a5269; border-radius:5px;
+            selection-background-color:#2868a5; selection-color:#ffffff;
+        }
+        QLineEdit, QAbstractSpinBox, QComboBox { padding:3px 5px; }
+        QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border-color:#70b5e1; }
+        QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { color:#8297a9; border-color:#2a3d4f; }
+        QComboBox QAbstractItemView { background:#1a2b3d; border:1px solid #395269; selection-background-color:#2868a5; }
+        QSlider::groove:horizontal { height:5px; background:#344a60; border-radius:2px; }
+        QSlider::sub-page:horizontal { background:#397bb2; border-radius:2px; }
+        QSlider::handle:horizontal { width:14px; margin:-5px 0; background:#91c9f0; border:1px solid #91c9f0; border-radius:7px; }
+        QSlider::handle:horizontal:disabled { background:#687e91; border-color:#687e91; }
+        QScrollBar:vertical { background:#132130; width:9px; }
+        QScrollBar:horizontal { background:#132130; height:9px; }
+        QScrollBar::handle { background:#3d5971; border-radius:4px; min-height:22px; min-width:22px; }
+        QScrollBar::add-line, QScrollBar::sub-line { height:0; width:0; }
+        QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }
+        QToolTip { background:#24394c; color:#e7f1f8; border:1px solid #486078; }
         """)
         root = QWidget(); self.setCentralWidget(root)
         layout = QVBoxLayout(root); layout.setContentsMargins(18, 14, 18, 14)
@@ -147,118 +193,14 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         mapping = QScrollArea(); mapping.setWidgetResizable(True); mapping.setFrameShape(QFrame.NoFrame)
         mapping.setWidget(mapping_content); tabs.addTab(mapping, "建图与选图")
         self._build_diagnostics(tabs)
-        tabs.addTab(self._build_water(), "水质")
+        self.water_dashboard = WaterDashboard()
+        tabs.addTab(self.water_dashboard, "水质 Water")
         if self.under_url:
             self.under_panel = UnderwaterPanel(self.under_url, mock=self.under_mock,
                                               log=self._log, parent=self)
             body.addWidget(self.under_panel, 1)
-        camera = QFrame(); camera.setObjectName("card"); camera_layout = QVBoxLayout(camera); camera_layout.addWidget(QLabel("前向摄像头")); camera_label = QLabel("摄像头画面预留\n接入 WebRTC 后显示"); camera_label.setAlignment(Qt.AlignCenter); camera_label.setMinimumHeight(125); camera_label.setStyleSheet("background:#172a39;color:#a9bdc9;border-radius:8px;"); camera_layout.addWidget(camera_label); side_layout.addWidget(camera)
+        camera = QFrame(); camera.setObjectName("card"); camera_layout = QVBoxLayout(camera); camera_layout.addWidget(QLabel("前向摄像头")); camera_label = QLabel("摄像头画面预留\n接入 WebRTC 后显示"); camera_label.setObjectName("cameraPlaceholder"); camera_label.setAlignment(Qt.AlignCenter); camera_label.setMinimumHeight(125); camera_layout.addWidget(camera_label); side_layout.addWidget(camera)
         self.status_bar = QLabel("等待网关状态"); self.status_bar.setObjectName("muted"); layout.addWidget(self.status_bar)
-
-    def _build_water(self):
-        page = QScrollArea()
-        page.setWidgetResizable(True)
-        page.setFrameShape(QFrame.NoFrame)
-        content = QWidget()
-        page.setWidget(content)
-        page.setStyleSheet("""
-            QLabel { background: transparent; }
-            QFrame#waterHeader { background: #183e49; border-radius: 10px; }
-            QLabel#waterTitle { color: #ffffff; font-size: 18px; font-weight: 600; }
-            QLabel#waterSummary { color: #bde5dc; font-size: 12px; }
-            QFrame#waterCard { background: white; border: 1px solid #d8e4e6; border-radius: 10px; }
-            QLabel#waterName { color: #435e68; font-size: 13px; font-weight: 600; }
-            QLabel#waterValue { color: #164c51; font-size: 23px; font-weight: 600; }
-            QLabel#waterValue[state="waiting"] { color: #637681; font-size: 15px; }
-            QLabel#waterValue[state="attention"] { color: #98551c; font-size: 15px; }
-            QLabel#waterDetail { color: #536e78; font-size: 12px; }
-        """)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(5, 8, 5, 8)
-        layout.setSpacing(8)
-        header = QFrame()
-        header.setObjectName("waterHeader")
-        top = QHBoxLayout(header)
-        top.setContentsMargins(13, 10, 13, 10)
-        title = QLabel("水质监测")
-        title.setObjectName("waterTitle")
-        top.addWidget(title)
-        self.water_summary = QLabel("等待遥测")
-        self.water_summary.setObjectName("waterSummary")
-        top.addWidget(self.water_summary, 1, Qt.AlignRight | Qt.AlignVCenter)
-        layout.addWidget(header)
-
-        self.water_readings = {}
-        self.water_details = {}
-        for key, name in (("ph", "酸碱度 pH"), ("ec", "电导率"), ("chlorine", "余氯"), ("turbidity", "浊度")):
-            card = QFrame()
-            card.setObjectName("waterCard")
-            box = QVBoxLayout(card)
-            box.setContentsMargins(14, 8, 14, 9)
-            box.setSpacing(2)
-            heading = QLabel(name)
-            heading.setObjectName("waterName")
-            box.addWidget(heading)
-            value = QLabel("等待水质数据")
-            value.setObjectName("waterValue")
-            value.setProperty("state", "waiting")
-            value.setWordWrap(True)
-            box.addWidget(value)
-            self.water_readings[key] = value
-            detail = QLabel()
-            detail.setObjectName("waterDetail")
-            detail.setWordWrap(True)
-            box.addWidget(detail)
-            detail.hide()
-            self.water_details[key] = detail
-            layout.addWidget(card)
-        layout.addStretch()
-        return page
-
-    def _refresh_water(self, packet, fresh):
-        readings = packet.get("water_quality")
-        statuses = {"offline": "设备离线或无应答", "unconfigured": "待配置串口或地址",
-                    "config_error": "地址或波特率配置错误", "protocol_error": "通讯帧异常",
-                    "stale": "采样已过期"}
-        formats = {"ph": (2, ""), "ec": (1, " μS/cm"), "chlorine": (2, " mg/L"),
-                   "turbidity": (2, " NTU")}
-        valid = 0
-        for key, label in self.water_readings.items():
-            entry = readings.get(key) if fresh and isinstance(readings, dict) else None
-            if not isinstance(entry, dict):
-                entry = {}
-            status = entry.get("status")
-            text = "等待水质数据" if fresh else "无实时遥测"
-            state = "waiting"
-            parts = []
-            if status in ("ok", "range_required"):
-                value = entry.get("value")
-                if status == "range_required":
-                    text = "待确认电极常数" if key == "ec" else "待确认量程"
-                    state = "attention"
-                elif type(value) in (int, float) and math.isfinite(value):
-                    digits, unit = formats[key]
-                    text = f"{value:.{digits}f}{unit}"
-                    state = "ok"
-                    valid += 1
-                for field, name, precision, unit in (("temperature_c", "温度", 1, "°C"),
-                        ("salinity_ppm", "盐度", 0, "ppm"), ("tds_ppm", "TDS", 0, "ppm")):
-                    number = entry.get(field)
-                    if type(number) in (int, float) and math.isfinite(number):
-                        parts.append(f"{name} {number:.{precision}f} {unit}")
-            elif isinstance(status, str) and status in statuses:
-                text = statuses[status]
-                state = "attention"
-            label.setText(text)
-            if label.property("state") != state:
-                label.setProperty("state", state)
-                label.style().unpolish(label)
-                label.style().polish(label)
-            label.parentWidget().setToolTip(str(entry.get("detail", "")))
-            detail = self.water_details[key]
-            detail.setText("   ·   ".join(parts))
-            detail.setVisible(bool(parts))
-        self.water_summary.setText(f"有效读数  {valid} / {len(formats)}" if fresh else "无实时遥测")
 
     def _build_manual(self, parent):
         box = QVBoxLayout(parent); box.setContentsMargins(4, 8, 4, 8)
@@ -712,7 +654,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.conditions.setText(condition)
         self.conditions.setToolTip("\n".join(b.get("message", "") for b in blockers))
         self.data_age.setText("实时遥测" if fresh else "遥测已过期")
-        self._refresh_water(packet, fresh)
+        self.water_dashboard.set_telemetry(packet, fresh, self.last_telemetry_at)
         rtk = packet.get("rtk") or {}
         fix = {"fixed": "固定解", "float": "浮点解", "single": "单点", "differential": "差分定位",
                "none": "无解", "disconnected": "串口断开", "other": "其他解",
@@ -727,7 +669,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         phase_label = ("故障停机（请先取消任务）" if phase == "PAUSED" and task.get("pause_kind") == "fault"
                        else PHASES.get(phase, phase or "等待任务状态"))
         self.task_status.setText((phase_label + "\n" + mode) if task_fresh else "任务状态未知")
-        self.task_status.setStyleSheet("color:#00877e;font-weight:bold;" if task_fresh and phase == "COMPLETE" else "")
+        self.task_status.setStyleSheet("color:#8ae2c2;font-weight:bold;" if task_fresh and phase == "COMPLETE" else "")
         self.task_reason.setText(str(task.get("reason", "")) if task_fresh else "")
         details = ""
         if task_fresh and task.get("start_edge_id"):
