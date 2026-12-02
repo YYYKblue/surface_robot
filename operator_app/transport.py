@@ -483,27 +483,23 @@ class SocketWorker(QThread):
                                         segments=[], point_count=0, truncated=False)
         def mock_patrol(spacing):
             t = tasks["area_patrol"]
-            y0 = min(1.6, max(.4, pose["y"]))
-            sign = 1 if 1.6-y0 >= y0-.4-1e-9 else -1
-            depth = 1.6-y0 if sign == 1 else y0-.4
-            rows = 1 + math.floor(depth/spacing + 1e-9)
+            rows = max(1, math.floor(2.0 / spacing))
+            y0 = (2.0 - (rows-1)*spacing) / 2
             points = []
-            forward = pose["x"] <= 1.6
             for row in range(rows):
-                y = y0 + sign*row*spacing
-                xs = (.5, 2.7) if forward else (2.7, .5)
-                if row == 0:
-                    xs = (pose["x"], xs[1])
-                forward = not forward
-                points.extend([[x,y] for x in xs])
+                y = y0 + row*spacing
+                xs = (.35, 2.85) if row % 2 == 0 else (2.85, .35)
+                points.extend([[x, y] for x in xs])
             plan_id = uuid.uuid4().hex
-            t.update(lane_spacing_m=spacing, lane_count=rows, lanes_done=0, reachable_m2=2.2*depth, skipped_m2=2.2*(1.2-depth),
-                     area_coverage=0., plan_id=plan_id, completion_scope="area_patrol")
+            t.update(lane_spacing_m=spacing, lane_count=rows, lanes_done=0, reachable_m2=6.4,
+                     preview_lane_count=rows, skipped_m2=0., area_coverage=0., plan_id=plan_id,
+                     completion_scope="area_patrol")
             t["actual_track"]["patrol_plan"] = dict(frame_id="map", map_id="mock-map",
                                                     plan_id=plan_id, points=points)
 
-        mock_patrol(.4)
+        mock_patrol(.8)
         start_pose = dict(pose)
+        patrol_points, patrol_lane_ends = [], []
         last_tracks = 0.
         sequence = 0
         while not self.stop_requested.wait(.1):
@@ -567,13 +563,12 @@ class SocketWorker(QThread):
                         for task in tasks.values():
                             task.update(phase="IDLE", run_id="", cleaning_speed=0, forward_boost_percent=0, forward_boost_enabled=False)
                             task["actual_track"].update(run_id="", segments=[], point_count=0)
-                        mock_patrol(.4)
+                        mock_patrol(.8)
                     else:
                         success, message = False, "当前模式不支持此操作"
                 elif op == "initial_pose" and not occupied:
                     initialized, ready = now, False
                     pose = {key: packet[key] for key in ("x", "y", "yaw")}
-                    mock_patrol(tasks["area_patrol"]["lane_spacing_m"])
                 elif op == "task":
                     kind, action = packet["task_type"], packet["action"]
                     if action == "set_lane_spacing" and kind == "area_patrol":
@@ -602,8 +597,16 @@ class SocketWorker(QThread):
                                            completion_scope="remaining_open_route" if kind == "l" else "rectangle_route",
                                            coverage_complete=False, returning_to_start=False)
                         if kind == "area_patrol":
-                            mock_patrol(tasks[kind]["lane_spacing_m"])
-                            tasks[kind].update(phase="PATROLLING", start_edge_id="", current_edge_id="",
+                            points = tasks[kind]["actual_track"]["patrol_plan"]["points"]
+                            xy = [pose["x"], pose["y"]]
+                            near = min(range(len(points)), key=lambda i: math.dist(xy, points[i]))
+                            lengths = [math.dist(a, b) for a, b in zip(points, points[1:])]
+                            reverse = math.fsum(lengths[:near]) > math.fsum(lengths[near:]) + 1e-9
+                            indices = list(range(near, -1, -1) if reverse else range(near, len(points)))
+                            patrol_points = [xy] + [points[i] for i in indices]
+                            patrol_lane_ends = [j+2 for j, (a, b) in enumerate(zip(indices, indices[1:]))
+                                                if min(a, b) % 2 == 0]
+                            tasks[kind].update(phase="PATROLLING", lane_count=len(patrol_lane_ends), start_edge_id="", current_edge_id="",
                                                completion_scope="area_patrol", coverage_complete=None,
                                                lanes_done=0, area_coverage=0.)
                         tasks[kind].update(forward_boost_cutoff_reached=False, boost_edge_index=None)
@@ -632,11 +635,13 @@ class SocketWorker(QThread):
                 elapsed = now-started
                 if active == "area_patrol":
                     t = tasks[active]
-                    points = [[start_pose["x"], start_pose["y"]], *t["actual_track"]["patrol_plan"]["points"]]
+                    points = patrol_points
                     progress = min(elapsed/8, 1.)*(len(points)-1)
                     idx = min(int(progress), len(points)-2)
                     a, b, fraction = points[idx], points[idx+1], progress-idx
-                    t.update(lanes_done=int(progress)//2, area_coverage=min(elapsed/8, 1.))
+                    # Coverage here is a display fixture based on completed work passes.
+                    done = sum(end <= progress for end in patrol_lane_ends)
+                    t.update(lanes_done=done, area_coverage=min(1., done*2.5*t["lane_spacing_m"]/6.4))
                 elif elapsed < 3:
                     a, b, fraction = [start_pose["x"], start_pose["y"]], segments[0]["points"][0], elapsed/3
                 else:

@@ -1,26 +1,24 @@
-"""Pose-driven execution and measured coverage. The caller owns time and output."""
+"""Run the longer part of a fixed map route from its nearest waypoint."""
 from dataclasses import dataclass, fields
 import math
 
 import numpy as np
 
-from .planner import Leg, mark_band
+from .planner import mark_band
+from .sweep import Leg
 
 
 @dataclass(frozen=True)
 class Settings:
-    lane_spacing_m: float = .40
-    arrival_m: float = .18
+    lane_spacing_m: float = .80
+    arrival_m: float = .20
     lookahead_m: float = .45
-    pose_jump_m: float = .35
-    slowdown_m: float = .25
+    slowdown_m: float = .35
     turn_enter_deg: float = 20.
     turn_exit_deg: float = 10.
-    drive_percent: int = 22
+    drive_percent: int = 18
     slow_percent: int = 14
-    turn_percent: int = 20
-    side_percent: int = 25
-    stall_sec: float = 20.
+    turn_percent: int = 15
 
     def validate(self):
         if any(not math.isfinite(getattr(self, f.name)) or getattr(self, f.name) <= 0 for f in fields(self)):
@@ -29,7 +27,7 @@ class Settings:
                 and self.arrival_m < min(self.lookahead_m, self.slowdown_m)
                 and self.turn_exit_deg < self.turn_enter_deg < 90
                 and self.slow_percent <= self.drive_percent
-                and max(self.drive_percent, self.side_percent, self.turn_percent) <= 100):
+                and max(self.drive_percent, self.turn_percent) <= 100):
             raise ValueError("巡游间距、控制阈值或推力百分比无效")
         return self
 
@@ -38,101 +36,69 @@ class Settings:
 class Output:
     direction: str = "STOP"
     percent: int = 0
-    side: int = 0
-
-
-def wrap(angle):
-    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 class Mission:
-    def __init__(self, grid, route, settings):
+    def __init__(self, grid, route, settings, position):
         self.grid, self.route, self.settings = grid, route, settings
-        self.legs = list(route.legs)
+        points = [route.legs[0].start, *(leg.end for leg in route.legs)]
+        self.waypoint = min(range(len(points)), key=lambda i: math.dist(position, points[i]))
+        before = route.legs[:self.waypoint]
+        after = route.legs[self.waypoint:]
+        backward_m = math.fsum(math.dist(s.start, s.end) for s in before)
+        forward_m = math.fsum(math.dist(s.start, s.end) for s in after)
+        self.reverse = backward_m > forward_m + 1e-9
+        self.legs = (tuple(Leg(s.end, s.start, s.kind) for s in reversed(before))
+                     if self.reverse else after)
         self.index = self.finished_lanes = 0
-        self.total_lanes = sum(l.kind == "lane" for l in self.legs)
+        self.total_lanes = sum(leg.kind == "lane" for leg in self.legs)
         self.region_cells = int(route.region.sum())
         self.observed = np.zeros_like(route.region)
         self.observed_cells = 0
+        first = self.legs[0]
+        self.entry = (Leg(position, first.start, "entry")
+                      if math.dist(position, first.start) > self.tolerance(first) else None)
+        self.resume()
+
+    def tolerance(self, leg):
+        return min(self.settings.arrival_m, .40 * math.dist(leg.start, leg.end))
+
+    def resume(self):
+        # Reacquire the unfinished leg from fresh pose without reselecting a route
+        # or crediting the distance drifted while paused.
         self.previous = None
-        self.turning = False
-        self.reset_watchdog()
+        self.aligning = True
 
-    def reset_watchdog(self):
-        self.best, self.last_improvement, self.watch_mode = math.inf, None, ""
-
-    def watch(self, error, mode, now):
-        if mode != self.watch_mode or self.last_improvement is None or error < self.best-.012:
-            self.best, self.last_improvement, self.watch_mode = error, now, mode
-        elif now-self.last_improvement > self.settings.stall_sec:
-            raise ValueError("推进或转向持续无进展")
-
-    def _target(self, position):
-        leg = self.legs[self.index]
+    def update(self, pose):
+        position, yaw = pose[:2], pose[2]
+        leg = self.entry or self.legs[self.index]
+        c = self.settings
         dx, dy = leg.end[0] - leg.start[0], leg.end[1] - leg.start[1]
         length = math.hypot(dx, dy)
-        if not length:
-            return leg.end
-        along = ((position[0]-leg.start[0])*dx + (position[1]-leg.start[1])*dy) / length
-        scale = min(length, max(0., along) + self.settings.lookahead_m) / length
-        return leg.start[0] + scale*dx, leg.start[1] + scale*dy
-
-    def rejoin(self, position):
-        # Aim along the unfinished leg from the latest position. If the direct
-        # approach crosses an island, join the same target over safe connectors.
-        target = self._target(position)
-        if not self.grid.clear(position, target):
-            points = self.grid.connect(position, target)
-            self.legs[self.index:self.index] = [Leg(a, b, "entry") for a, b in zip(points, points[1:]) if a != b]
-        self.previous = None
-        self.turning = False
-        self.reset_watchdog()
-
-    def update(self, pose, now):
-        position, yaw = pose[:2], pose[2]
-        leg = self.legs[self.index]
-        c = self.settings
-        if not self.grid.label(position):
-            raise ValueError("船位离开可航区域")
-        if self.previous is not None:
-            if math.dist(position, self.previous) > c.pose_jump_m or not self.grid.clear(self.previous, position):
-                raise ValueError("相邻位姿跳变或跨越边界")
+        ux, uy = dx/length, dy/length
+        x, y = position[0] - leg.start[0], position[1] - leg.start[1]
+        along, cross = x*ux + y*uy, y*ux - x*uy
+        remaining = math.dist(position, leg.end)
+        passed = leg.kind == "lane" and along >= length
+        if passed and abs(cross) > self.route.spacing / 2:
+            raise ValueError("船已越过本趟终点且横偏超过半个航线间距")
         if leg.kind == "lane":
             self.observed_cells += mark_band(self.observed, self.grid, self.previous or position,
                                              position, self.route.spacing, self.route.region)
         self.previous = position
-        remaining = math.dist(position, leg.end)
-        # Keep short transfers meaningful when a fine sweep spacing is selected.
-        tolerance = min(c.arrival_m, self.route.spacing * .45)
-        dx, dy = leg.end[0] - leg.start[0], leg.end[1] - leg.start[1]
-        length = math.hypot(dx, dy)
-        ex, ey = position[0] - leg.end[0], position[1] - leg.end[1]
-        # Accept crossing a lane's end within its half-width. A transfer or
-        # obstacle detour still has to reach its waypoint before changing leg.
-        passed = (leg.kind == "lane" and length > 0 and ex*dx + ey*dy >= 0
-                  and abs(ex*dy - ey*dx) <= tolerance*length)
-        if remaining <= tolerance or passed:
-            self.finished_lanes += leg.kind == "lane"
-            self.index += 1
-            self.turning = False
-            self.reset_watchdog()
+        if remaining <= self.tolerance(leg) or passed:
+            if self.entry:
+                self.entry = None
+            else:
+                self.index += 1
+                self.finished_lanes += leg.kind == "lane"
+            self.aligning = True
             return Output()
-        aim = self._target(position)
-        if not self.grid.clear(position, aim):
-            raise ValueError("前视点连接越过可航边界")
-        bearing = wrap(math.atan2(aim[1]-position[1], aim[0]-position[0])-yaw)
-        # Use a lateral transfer when the hull is already broadside to a straight connector.
-        if leg.kind == "transfer" and abs(abs(bearing)-math.pi/2) <= math.radians(c.turn_enter_deg):
-            self.watch(remaining, "side", now)
-            return Output(side=c.side_percent if bearing>0 else -c.side_percent)
-        limit = c.turn_exit_deg if self.turning else c.turn_enter_deg
-        # At a map edge a small heading error can point outside the known
-        # cells even when the segment to the target stays entirely inside.
-        distance = math.dist(position, aim)
-        forward = (position[0] + distance*math.cos(yaw), position[1] + distance*math.sin(yaw))
-        self.turning = abs(bearing) > math.radians(limit) or not self.grid.clear(position, forward)
-        if self.turning:
-            self.watch(abs(bearing), "turn", now)
-            return Output("LEFT" if bearing>0 else "RIGHT", c.turn_percent)
-        self.watch(remaining, "forward", now)
+        target = min(length, max(0., along) + c.lookahead_m)
+        bearing = math.atan2(leg.start[1] + target*uy - position[1],
+                             leg.start[0] + target*ux - position[0])
+        error = math.degrees(math.atan2(math.sin(bearing-yaw), math.cos(bearing-yaw)))
+        self.aligning = abs(error) > (c.turn_exit_deg if self.aligning else c.turn_enter_deg)
+        if self.aligning:
+            return Output("LEFT" if error > 0 else "RIGHT", c.turn_percent)
         return Output("FORWARD", c.slow_percent if remaining < c.slowdown_m else c.drive_percent)

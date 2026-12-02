@@ -331,7 +331,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.spacing_input.setRange(.10, 10.)
         self.spacing_input.setSingleStep(.05)
         self.spacing_input.setSuffix(" m")
-        self.spacing_input.setValue(.40)
+        self.spacing_input.setValue(.80)
         row.addWidget(self.spacing_input)
         self.spacing_input.valueChanged.connect(self._refresh_controls)
         self.spacing_apply = QPushButton("更新航线")

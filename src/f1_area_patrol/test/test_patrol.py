@@ -1,112 +1,139 @@
+import json
 import math
 
 import numpy as np
 import pytest
 
-from f1_localization.map_io import Occupancy, MapProfileError
-from f1_area_patrol.mission import Mission, Settings
-from f1_area_patrol.planner import WaterGrid, plan
+from f1_localization.map_io import Occupancy
+from f1_area_patrol.mission import Mission, Output, Settings
+from f1_area_patrol.planner import Plan, WaterGrid, plan, read_survey
+from f1_area_patrol.sweep import Leg
 
 
-def water(free):
-    return WaterGrid(Occupancy(.05, -2., -1., free.shape[1], free.shape[0], free, 1-free, free))
+def water(free, **kwargs):
+    return WaterGrid(Occupancy(.05, 0., 0., free.shape[1], free.shape[0], free, 1-free, free), **kwargs)
 
 
-def test_island_concavity_smaller_component_and_coverage():
-    free = np.ones((110, 210), np.uint8)
-    free[:, 80:91] = 0
-    free[18:46, 20:48] = 0
-    free[74:, :45] = 0
-    g = water(free)
-    start = g.xy((52, 15))
-    route = plan(g, start, .35)
-    assert route.disconnected_m2 > route.region.sum()*g.res**2
-    assert route.skipped_m2 > 0 and all(l.kind != "repair" for l in route.legs)
-    assert all(g.clear(l.start, l.end) for l in route.legs)
-    assert route.legs[0].start == start
-    assert all(a.end == b.start for a, b in zip(route.legs, route.legs[1:]))
-    with pytest.raises(MapProfileError):
-        plan(g, g.xy((35, 84)), .35)
+def rectangular_route():
+    g = water(np.ones((60, 100), np.uint8))
+    legs = (Leg((.5, .5), (4.5, .5), "lane"), Leg((4.5, .5), (4.5, 1.3), "transfer"),
+            Leg((4.5, 1.3), (.5, 1.3), "lane"))
+    mask = np.ones(g.map.free.shape, bool)
+    return g, Plan(legs, mask, np.zeros_like(mask), 0., 0., .8)
 
 
-def test_corner_supercover_and_rejoin():
-    free = np.ones((35, 60), np.uint8)
-    g = water(free)
-    g.free[16, 21] = g.labels[16, 21] = 0
-    a, b = g.xy((16, 20)), g.xy((17, 21))
-    assert not g.clear(a, b)
-    assert all(g.clear(p, q) for p, q in zip(g.connect(a, b), g.connect(a, b)[1:]))
-    mission = Mission(g, plan(g, a, .4), Settings())
-    mission.rejoin(b)
-    assert g.clear(b, mission._target(b))
-    assert mission.finished_lanes == mission.observed_cells == 0
-
-
-def test_drive_sequence_with_pose_feedback():
+def test_centered_lines_and_bank_inset():
     g = water(np.ones((48, 96), np.uint8))
-    x, y = g.xy((24, 48))
-    m = Mission(g, plan(g, (x, y), .4), Settings())
+    p = plan(g, .80, heading_deg=0.)
+    lanes = [leg for leg in p.legs if leg.kind == "lane"]
+    assert len(lanes) == 3
+    ys = sorted(leg.start[1] for leg in lanes)
+    assert np.diff(ys) == pytest.approx([.8, .8])
+    # Centre the passes between the first and last represented sweep-grid rows.
+    assert abs(ys[0] - (47*g.res - ys[-1])) <= g.res + 1e-9
+    for leg in lanes:
+        assert sorted((leg.start[0], leg.end[0])) == pytest.approx([.35, 4.4])
+    assert all(a.end == b.start for a, b in zip(p.legs, p.legs[1:]))
+    assert np.all(p.region) and p.band.any()
+
+
+def test_island_links_and_disconnected_water():
+    free = np.ones((100, 210), np.uint8)
+    free[:, 110:120] = 0
+    free[30:56, 40:55] = 0
+    free[76:, :17] = 0
+    g = water(free)
+    p = plan(g, .4, heading_deg=0.)
+    assert p.disconnected_m2 == pytest.approx(free[:, 120:].sum() * g.res**2)
+    assert np.array_equal(p.region[:, :110], free[:, :110]) and not p.region[:, 110:].any()
+    for leg in p.legs:
+        for xy in np.linspace(leg.start, leg.end, 100):
+            assert p.region[g.cell(*xy)]
+    assert all(a.end == b.start for a, b in zip(p.legs, p.legs[1:]))
+
+
+def test_survey_hull_boundary_and_standalone_track_file(tmp_path):
+    track = np.array([[.5, .5], [4., .5], [4., 2.], [.5, 2.]])
+    path = tmp_path / "lake.yaml"
+    path.with_suffix(".track.json").write_text(json.dumps(dict(frame_id="map", fields=["y", "x"],
+        samples=[[y, x] for x, y in track])))
+    assert np.array_equal(read_survey(path), track)
+    free = np.ones((80, 120), np.uint8)
+    grid = water(free, survey=track)
+    assert grid.source == "survey_hull"
+    route = plan(grid, .80, heading_deg=0.)
+    assert route.region[grid.cell(1., 1.)] and not route.region[grid.cell(4.5, 2.5)]
+    grid = water(free, survey=track, polygon=[.3, .3, 5., .3, 5., 3., .3, 3.])
+    assert grid.source == "boundary" and plan(grid, .8).region[grid.cell(4.5, 2.5)]
+
+
+@pytest.mark.parametrize("point,waypoint,reverse,segment_count", [
+    ((.55, .52), 0, False, 3),
+    ((4.45, .49), 1, False, 2),
+    ((4.46, 1.31), 2, True, 2),
+    ((.51, 1.3), 3, True, 3)])
+def test_start_at_nearest_waypoint_then_longer_distance(point, waypoint, reverse, segment_count):
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), point)
+    assert (m.waypoint, m.reverse, len(m.legs)) == (waypoint, reverse, segment_count)
+    assert not m.entry
+    assert m.legs[0].start == ([route.legs[0].start] + [s.end for s in route.legs])[waypoint]
+    assert m.legs[-1].end == (route.legs[0].start if reverse else route.legs[-1].end)
+
+
+def test_tie_forward_and_entry_from_outside_map():
+    g, p = rectangular_route()
+    p.legs = (Leg((.5, .5), (2.5, .5), "lane"), Leg((2.5, .5), (4.5, .5), "lane"))
+    m = Mission(g, p, Settings(), (2.5, -1.))
+    assert m.waypoint == 1 and not m.reverse
+    assert m.entry == Leg((2.5, -1.), (2.5, .5), "entry")
+    assert m.update((2.5, -1., math.pi/2)) == Output("FORWARD", 18)
+    assert m.update((2.5, .5, math.pi/2)) == Output()
+    assert m.entry is None and m.index == m.observed_cells == 0
+
+
+def test_hysteresis_slowdown_end_tolerance_and_excess_overshoot():
+    g, p = rectangular_route()
+    m = Mission(g, p, Settings(), p.legs[0].start)
+    assert m.update((.5, .5, math.radians(16))) == Output("RIGHT", 15)
+    assert m.update((.5, .5, math.radians(9))) == Output("FORWARD", 18)
+    assert m.update((.5, .5, math.radians(19))) == Output("FORWARD", 18)
+    assert m.update((.5, .5, math.radians(-21))) == Output("LEFT", 15)
+    assert m.update((4.2, .5, 0.)) == Output("FORWARD", 14)
+    assert m.update((4.53, .88, 0.)) == Output()
+    assert m.index == m.finished_lanes == 1
+    assert m.update((4.5, .6, 0.)) == Output("LEFT", 15)
+    assert m.update((4.5, 1.11, math.pi/2)) == Output()
+    assert m.index == 2
+    with pytest.raises(ValueError, match="越过"):
+        m.update((.49, 1.71, math.pi))
+
+
+def test_short_leg_and_stationary_feedback():
+    g, p = rectangular_route()
+    p.legs = (Leg((2., 1.), (2.25, 1.), "lane"),)
+    m = Mission(g, p, Settings(), (2., 1.))
+    for _ in range(1100):
+        assert m.update((2., 1., math.pi/2)) == Output("RIGHT", 15)
+        assert m.update((2., 1., 0.)) == Output("FORWARD", 14)
+    assert m.update((2.14, 1., 0.)) == Output("FORWARD", 14)
+    assert m.update((2.16, 1., 0.)) == Output()
+
+
+@pytest.mark.parametrize("xy", [(.7, .3), (4.56, 1.27), (.3, 1.7)])
+def test_drive_sequence_and_coverage(xy):
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), xy)
+    x, y = xy
     yaw = 0.
-    commands = set()
-    for i in range(25000):
-        out = m.update((x, y, yaw), i*.05)
-        commands.add(out.direction)
+    for _ in range(4000):
+        demand = m.update((x, y, yaw))
         if m.index == len(m.legs):
             break
-        if out.direction in ("LEFT", "RIGHT"):
-            yaw += .04 if out.direction == "LEFT" else -.04
-        speed = .012 if out.direction == "FORWARD" else 0.
-        lateral = .009*np.sign(out.side)
-        x += speed*math.cos(yaw)-lateral*math.sin(yaw)
-        y += speed*math.sin(yaw)+lateral*math.cos(yaw)
+        if demand.direction in ("LEFT", "RIGHT"):
+            yaw += .04 if demand.direction == "LEFT" else -.04
+        if demand.direction == "FORWARD":
+            x += .012*math.cos(yaw)
+            y += .012*math.sin(yaw)
     assert m.index == len(m.legs) and m.finished_lanes == m.total_lanes
-    assert {"FORWARD", "STOP"} <= commands and commands & {"LEFT", "RIGHT"}
     assert 0 < m.observed_cells <= m.region_cells
-
-
-@pytest.mark.parametrize("start_row, direction", [(12, 1), (46, -1), (30, 1)])
-def test_sweeps_from_boat_toward_larger_half(start_row, direction):
-    g = water(np.ones((61, 121), np.uint8))
-    start = g.xy((start_row, 45))
-    route = plan(g, start, .4)
-    selected = np.argwhere(route.region)
-    assert np.all(direction * (selected[:, 0] - start_row) >= 0)
-    assert route.region.sum()*g.res**2 > route.skipped_m2
-    lanes = [l for l in route.legs if l.kind == "lane"]
-    assert len(lanes) >= 2 and lanes[0].start == start
-    headings = [np.sign(l.end[0]-l.start[0]) for l in lanes]
-    assert all(a == -b for a,b in zip(headings,headings[1:]))
-    assert all(route.region[g.cell(*l.end)] and g.clear(l.start,l.end) for l in route.legs)
-
-
-def test_gradual_drift_larger_than_old_cross_track_limit():
-    g = water(np.ones((75, 121), np.uint8))
-    start = g.xy((30, 55))
-    mission = Mission(g, plan(g, start, .4), Settings())
-    for i in range(11):
-        mission.update((start[0]+i*.01, start[1]-i*.03, 0.), i*.05)
-    assert mission.index == 0
-    with pytest.raises(ValueError, match="跳变"):
-        mission.update((start[0]+1., start[1]-.30, 0.), .6)
-
-
-def test_plan_from_free_cell_next_to_wall():
-    free = np.ones((30, 51), np.uint8)
-    free[:, 0] = 0
-    g = water(free)
-    start = g.xy((15, 1))
-    route = plan(g, start, .4)
-    assert route.legs[0].start == start
-    assert np.array_equal(g.labels > 0, free)
-    assert not g.label(g.xy((15, 0)))
-    assert all(g.clear(leg.start, leg.end) for leg in route.legs)
-
-
-def test_connector_at_map_border_does_not_wrap_or_leave_image():
-    free = np.ones((10, 12), np.uint8)
-    free[:8, 5] = 0
-    g = water(free)
-    for row in (0, 5):
-        a, b = g.xy((row, 0)), g.xy((row, 11))
-        points = g.connect(a, b)
-        assert len(points) > 2 and all(g.clear(p, q) for p, q in zip(points, points[1:]))

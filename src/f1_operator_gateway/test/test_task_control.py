@@ -544,3 +544,12 @@ def test_patrol_spacing_waits_for_matching_readback_and_locks_other_tasks():
     g.status("area_patrol", phase="PATROLLING")
     assert not g._task_view("area_patrol")["can_set_lane_spacing"]
     assert not g._task_view("rectangle")["can_start"]
+
+
+def test_manual_handoff_with_fifth_thruster_locked_only_for_patrol():
+    g = Gateway()
+    g.token = "manual-token"
+    g.control_state = dict(owner="operator_app", allow_fifth_thruster=False)
+    for kind in ("area_patrol", "rectangle", "l"):
+        g.status(kind, can_start=False, start_blockers=[dict(code="bridge", message="bridge is not READY")])
+        assert g._task_view(kind)["can_start"] == (kind == "area_patrol")

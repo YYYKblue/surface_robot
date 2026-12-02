@@ -10,8 +10,9 @@ from f1_pool_cleaning.ros_support import stamp_ns
 
 
 class Lease:
-    def __init__(self, node, owner_prefix="pool"):
+    def __init__(self, node, owner_prefix="pool", *, requires_fifth=True):
         self.owner_prefix = owner_prefix
+        self.requires_fifth = requires_fifth
         self.node = node
         self.token = self.owner = self.connection = ""
         self.epoch = self.granted_ns = self.sequence = self.generation = 0
@@ -45,7 +46,7 @@ class Lease:
             return "bridge or CTRL/ACK stale"
         if b.source != "NANO" or not b.armed or b.result != "OK":
             return "Nano does not have armed control (possibly RC takeover)"
-        if not b.allow_fifth_thruster:
+        if self.requires_fifth and not b.allow_fifth_thruster:
             return "bridge allow_fifth_thruster is false"
         if acquiring:
             ready = b.state == "READY" and not b.motion_authorized

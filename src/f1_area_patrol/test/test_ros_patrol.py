@@ -1,5 +1,6 @@
 """ROS node integration with synthetic map-frame localization and TF."""
 import json
+import math
 import time
 
 import numpy as np
@@ -44,37 +45,44 @@ def test_preview_pause_resume_and_fault(tmp_path):
         assert node.lease is None and not action('start')
         end = time.monotonic()+3.
         while node.route is None and time.monotonic()<end:
-            update()
+            node._tick()  # Map-only preview is available before localization.
             time.sleep(.005)
         node._status()
-        assert node.route and node.plan_id
+        assert node.route and node.plan_id and not action("start")
         old_plan = node.plan_id
-        # Move across the centre between preview and start; the larger side flips.
         update(2.)
-        assert action("start")
-        assert node.phase == "PLANNING"
-        end = time.monotonic()+3.
-        while node.phase == "PLANNING" and time.monotonic()<end:
-            update(2.12)  # Further drift during planning must not invalidate the job.
-            time.sleep(.005)
-        assert node.phase == "PATROLLING"
-        assert node.route.legs[0].start == (1., 2.) and node.plan_id != old_plan
-        assert node.route.region[node.grid.cell(2., 1.)]
-        assert not node.route.region[node.grid.cell(2., 2.3)]
+        assert action("start") and node.phase == "PATROLLING"
+        assert node.plan_id == old_plan
+        points = [node.route.legs[0].start] + [s.end for s in node.route.legs]
+        nearest = min(range(len(points)), key=lambda i: math.dist(points[i], (1., 2.)))
+        assert node.mission.waypoint == nearest
+        mission = node.mission
         run_id = node.run_id
         update(2.12)
         assert action('pause') and not node._spacing(SetLaneSpacing.Request(spacing_m=.5), SetLaneSpacing.Response()).success
         assert action('resume') and node.resume_sequence == 1 and node.run_id == run_id
         update(2.12)
-        assert node.phase == "PATROLLING"
+        assert node.phase == "PATROLLING" and node.mission is mission and node.plan_id == old_plan
         node._localization(String(data=json.dumps(dict(node.loc, ready=False))))
         assert node.phase == "PAUSED" and node.pause_kind == "fault" and not action("resume")
         assert action("cancel")
         assert node._spacing(SetLaneSpacing.Request(spacing_m=.5), SetLaneSpacing.Response()).success
         assert node.route is None
         update(2.12)
-        assert action("start") and node.phase == "PLANNING"
-        assert action("cancel")
+        assert action("start")
+        end = time.monotonic()+3.
+        while node.phase == "PLANNING" and time.monotonic()<end:
+            update(2.12)
+            time.sleep(.005)
+        assert node.route.spacing == .5 and node.plan_id != old_plan
+        assert node.phase == "PATROLLING" and action("cancel")
+        assert node._spacing(SetLaneSpacing.Request(spacing_m=.6), SetLaneSpacing.Response()).success
+        assert action("start") and node.phase == "PLANNING" and action("cancel")
+        end = time.monotonic()+3.
+        while node.future is not None and time.monotonic()<end:
+            update(2.12)
+            time.sleep(.005)
+        assert node.route.spacing == .6
         update(2.12)
         assert node.phase == "CANCELLED" and node.lease is None
     finally:
@@ -100,7 +108,7 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
     executor.add_node(node)
     executor.add_node(peer)
     state = ControlState(connected=True, state="READY", source="NANO", armed=True, result="OK",
-                         connection_id="test", epoch=1, allow_fifth_thruster=True)
+                         connection_id="test", epoch=1, allow_fifth_thruster=False)
     commands, releases = [], []
     state_pub = peer.create_publisher(ControlState, "/f1/control_state", 5)
     peer.create_subscription(ActuatorCommand, "/f1/actuator_command", commands.append, qos_profile_sensor_data)
@@ -116,6 +124,8 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
     peer.create_service(AcquireControl, "/f1/acquire_control", acquire)
     peer.create_service(ReleaseControl, "/f1/release_control", release)
     start = peer.create_client(Trigger, "/area_patrol/start")
+    xy = (0., 0.)
+    yaw = 0.
     def feedback():
         now = peer.get_clock().now()
         state.stamp = now.to_msg()
@@ -123,8 +133,8 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
         tf = TransformStamped()
         tf.header.frame_id, tf.child_frame_id = "map", "base_link"
         tf.header.stamp = now.to_msg()
-        tf.transform.translation.x, tf.transform.translation.y = 1., 1.
-        tf.transform.rotation.w = 1.
+        tf.transform.translation.x, tf.transform.translation.y = xy
+        tf.transform.rotation.z, tf.transform.rotation.w = math.sin(yaw/2), math.cos(yaw/2)
         node.tf.set_transform(tf, "test")
         node._localization(String(data=json.dumps(dict(ready=True, state="LOCALIZATION_READY",
             map_id=node.map_id, trajectory_id=1, initial_pose_stamp_ns=1, stamp_ns=now.nanoseconds))))
@@ -135,12 +145,23 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
             executor.spin_once(timeout_sec=.01)
         assert condition(), (node.phase, node.reason, node._blockers())
     try:
+        wait_for(lambda: node.route is not None)
+        first = node.route.legs[0]
+        xy = first.start
+        yaw = math.atan2(first.end[1]-xy[1], first.end[0]-xy[0])
+        feedback()
         wait_for(lambda: start.service_is_ready() and not node._blockers())
         reply = start.call_async(Trigger.Request())
         wait_for(reply.done)
         assert reply.result().success
-        wait_for(lambda: any(c.speed_percent or c.thrust_enabled for c in commands))
+        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 18 for c in commands))
+        yaw -= math.pi/2
+        wait_for(lambda: any(c.direction == ActuatorCommand.LEFT and c.speed_percent == 15 for c in commands))
         assert state.owner.startswith("patrol:") and all(c.token=="patrol-token" and not c.brush_enabled for c in commands)
+        for command in commands:
+            assert not command.thrust_enabled and command.thrust_percent == command.brush_percent == 0.
+            assert command.mode == (ActuatorCommand.BACK if command.direction in
+                                    (ActuatorCommand.LEFT, ActuatorCommand.RIGHT) else ActuatorCommand.FRONT)
         state.source = "RC"
         wait_for(lambda: bool(releases) and commands[-1].direction==ActuatorCommand.STOP and not commands[-1].thrust_enabled)
         assert releases == ["patrol-token"] and node.pause_kind=="fault" and not node.lease.token

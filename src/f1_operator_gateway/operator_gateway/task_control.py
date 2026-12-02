@@ -151,7 +151,8 @@ class TaskControl:
             # No other owner or hardware fault may be bypassed.
             if (item.get("code") == "bridge" and self.token
                     and self.control_state.get("owner") == "operator_app"
-                    and self._fresh_ready() and self.control_state.get("allow_fifth_thruster") is True):
+                    and self._fresh_ready()
+                    and (kind == "area_patrol" or self.control_state.get("allow_fifth_thruster") is True)):
                 continue
             blockers.append(item)
         if "can_start" not in value:

@@ -25,7 +25,6 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from f1_interfaces.msg import ActuatorCommand
 from f1_interfaces.srv import SetLaneSpacing
 from f1_localization.localization import yaw_from_quaternion
-from f1_localization.map_io import load_occupancy
 from f1_pool_cleaning.lease import Lease
 from f1_pool_cleaning.ros_support import stamp, stamp_ns
 from f1_pool_cleaning.runner import run
@@ -48,7 +47,9 @@ class PatrolNode(Node):
         self.live = param("output_enabled", False)
         polygon = self.declare_parameter("work_polygon_xy", [],
             ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY, dynamic_typing=True, read_only=True)).value
-        self.grid = WaterGrid(load_occupancy(path), polygon)
+        self.grid = WaterGrid.load(path, polygon)
+        heading = param("heading_deg", -1000.)
+        self.heading = None if heading == -1000. else heading
         self.spacing = self.cfg.lane_spacing_m
         self.phase, self.reason, self.pause_kind = "IDLE", "", ""
         self.run_id, self.completed, self.resume_sequence = "", 0, 0
@@ -56,9 +57,8 @@ class PatrolNode(Node):
         self.pose_ns = self.last_now = 0
         self.loc_received = self.pose_received = 0.
         self.identity = None
-        self.route = self.mission = self.plan_key = self.future = self.preview_start = None
-        self.plan_error, self.plan_id, self.plan_cells = "等待定位后规划", "", 0
-        self.preview_at = 0.
+        self.route = self.mission = self.future = None
+        self.plan_error, self.plan_id, self.plan_cells = "", "", 0
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -74,13 +74,14 @@ class PatrolNode(Node):
         self.preview = self.create_publisher(ActuatorCommand, PREFIX+"command_preview", 1)
         self.create_subscription(String, param("localization_status_topic", "/f1_localization/localization_status"),
                                  self._localization, latched)
-        self.lease = Lease(self, "patrol") if self.live else None
+        self.lease = Lease(self, "patrol", requires_fifth=False) if self.live else None
         for action in ("start", "pause", "resume", "stop", "cancel"):
             self.create_service(Trigger, PREFIX+action, partial(self._action, action))
         self.create_service(SetLaneSpacing, PREFIX+"set_lane_spacing", self._spacing)
-        self.create_timer(.05, self._tick)
+        self.create_timer(.02, self._tick)
         self.create_timer(.15, self._status)
         self.create_timer(.5, self._publish_track)
+        self._plan()
 
     def _localization(self, msg):
         try:
@@ -119,32 +120,22 @@ class PatrolNode(Node):
             return "船体地图位姿过期"
         return ""
 
-    def _prepare(self):
-        if self.phase not in TERMINAL or self.pose is None or self._loc_error():
-            return
-        xy = self.pose[:2]
-        key = (self._epoch(), self.spacing, self.grid.label(xy))
+    def _plan(self):
         if self.future is not None:
-            if not self.future.done():
-                return
-            future, self.future = self.future, None
-            try:
-                route = future.result()
-            except ValueError as exc:
-                self.route, self.plan_id, self.plan_error = None, "", str(exc)
-                return
-            if self.plan_key == key:
-                self._accept_plan(route)
-                return
-        if key == self.plan_key:
-            if self.grid.cell(*xy) == self.grid.cell(*self.preview_start) or time.monotonic() - self.preview_at < 1.:
-                return
-        if self.plan_key != key:
-            self.route, self.plan_id = None, ""
-        self.preview_at = time.monotonic()
-        self.plan_key, self.preview_start = key, xy
+            self.future.cancel()
+        self.route, self.mission, self.plan_id = None, None, ""
         self.plan_error = "正在规划巡游航线"
-        self.future = self.worker.submit(plan, self.grid, xy, self.spacing)
+        self.future = self.worker.submit(plan, self.grid, self.spacing, self.heading)
+
+    def _prepare(self):
+        if self.future is None or not self.future.done():
+            return
+        future, self.future = self.future, None
+        try:
+            self._accept_plan(future.result())
+        except ValueError as exc:
+            self.plan_error = str(exc)
+            self.get_logger().warning(self.plan_error)
 
     def _accept_plan(self, route):
         self.route, self.plan_id, self.plan_error = route, uuid.uuid4().hex, ""
@@ -152,13 +143,15 @@ class PatrolNode(Node):
         self._publish_plan()
 
     def _publish_plan(self):
-        points = [self.route.legs[0].start, *[leg.end for leg in self.route.legs]]
+        legs = self.route.legs
+        points = [leg.start for leg in legs] + [legs[-1].end]
         path = RosPath()
         path.header.frame_id, path.header.stamp = "map", self.get_clock().now().to_msg()
-        for x, y in points:
+        for (x, y), leg in zip(points, (*legs, legs[-1])):
             pose = PoseStamped(header=path.header)
             pose.pose.position.x, pose.pose.position.y = x, y
-            pose.pose.orientation.w = 1.
+            yaw = math.atan2(leg.end[1]-leg.start[1], leg.end[0]-leg.start[0])
+            pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
             path.poses.append(pose)
         self.path_pub.publish(path)
         m = self.grid.map
@@ -166,9 +159,9 @@ class PatrolNode(Node):
         region.info.resolution, region.info.width, region.info.height = m.resolution_m, m.width, m.height
         region.info.origin.position.x, region.info.origin.position.y = m.origin_x_m, m.origin_y_m
         region.info.origin.orientation.w = 1.
-        cells = np.full(self.grid.free.shape, -1, dtype=np.int8)
-        cells[self.grid.free>0] = 50
-        cells[self.grid.labels == self.grid.label(points[0])] = 25
+        cells = np.full(self.grid.map.free.shape, -1, dtype=np.int8)
+        cells[self.grid.map.free > 0] = 25
+        cells[np.flipud(self.grid.water)] = 50
         cells[self.route.region] = 0
         region.data = array("b", np.flipud(cells).tobytes())
         self.region_pub.publish(region)
@@ -180,7 +173,8 @@ class PatrolNode(Node):
             res.success, res.message = False, "仅允许在任务开始前设置有效间距（0.10–10 m，至少一个栅格）"
         else:
             if self.spacing != req.spacing_m:
-                self.spacing, self.route, self.plan_id, self.plan_key = req.spacing_m, None, "", None
+                self.spacing = req.spacing_m
+                self._plan()
             res.success, res.message = True, "巡游间距已设置"
         return res
 
@@ -193,8 +187,8 @@ class PatrolNode(Node):
             errors.append(("localization", loc))
         if stream:
             errors.append(("feedback", stream))
-        if self.pose is not None and not self.grid.label(self.pose[:2]):
-            errors.append(("route", "船位在已知可航水域外"))
+        if self.route is None and self.future is None:
+            errors.append(("route", self.plan_error))
         if self.lease:
             error = self.lease.error(acquiring=True)
             if error:
@@ -207,19 +201,6 @@ class PatrolNode(Node):
         if self.lease:
             return self.lease.begin(resuming=resume)
         return self._lease_ready(resume, self.get_clock().now().nanoseconds)
-
-    def _finish_planning(self):
-        if not self.future.done():
-            return
-        future, self.future = self.future, None
-        try:
-            self._accept_plan(future.result())
-            self.mission = Mission(self.grid, self.route, self.cfg)
-            ok, reason = self._begin_motion(False)
-            if not ok:
-                self._halt(reason)
-        except ValueError as exc:
-            self._halt(str(exc))
 
     def _action(self, action, req, res):
         if action in ("start", "resume"):
@@ -237,23 +218,14 @@ class PatrolNode(Node):
             self.track_dirty = True
             self.run_id, self.completed, self.resume_sequence = uuid.uuid4().hex, 0, 0
             self.identity = self._epoch()
-            # Freeze the actual start exactly once. A drifting boat must not
-            # keep invalidating the job or be sent back to the preview origin.
-            start = self.pose[:2]
-            key = (self.identity, self.spacing, self.grid.label(start))
-            if self.route and self.future is None and self.plan_key == key and self.route.legs[0].start == start:
-                self.mission = Mission(self.grid, self.route, self.cfg)
-                res.success, res.message = self._begin_motion(False)
-                if not res.success:
-                    self._halt(res.message)
-            else:
-                if self.future:
-                    self.future.cancel()
-                self.preview_start, self.plan_key = start, key
-                self.route, self.mission, self.plan_id = None, None, ""
-                self.phase, self.reason, self.pause_kind = "PLANNING", "根据启动时船位规划巡游航线", ""
-                self.future = self.worker.submit(plan, self.grid, start, self.spacing)
+            self.mission = None
+            if self.route is None:
+                self.phase, self.reason, self.pause_kind = "PLANNING", "等待当前地图航线规划完成", ""
                 res.success, res.message = True, self.reason
+                return res
+            res.success, res.message = self._begin_motion(False)
+            if not res.success:
+                self._halt(res.message)
         elif action == "pause":
             if self.phase != "PATROLLING":
                 res.message = "当前没有执行中的巡游"
@@ -276,33 +248,31 @@ class PatrolNode(Node):
         error = self._loc_error() or self._pose_error()
         if error:
             return False, error
-        try:
-            self.mission.rejoin(self.pose[:2])
-        except ValueError as exc:
-            return False, str(exc)
-        self.phase, self.pause_kind, self.reason = "PATROLLING", "", "正在执行巡游航线"
+        if resuming:
+            self.mission.resume()
+            self.reason = "继续未完成的巡游航段"
+        else:
+            self.mission = Mission(self.grid, self.route, self.cfg, self.pose[:2])
+            direction = "反向" if self.mission.reverse else "正向"
+            self.reason = f"从规划点 {self.mission.waypoint + 1} {direction}巡游，共 {len(self.mission.legs)} 段"
+        self.phase, self.pause_kind = "PATROLLING", ""
         self.resume_sequence += int(resuming)
         return True, self.reason
 
     def _command(self, output):
         now = self.get_clock().now().nanoseconds
         deadline = now + 120_000_000
-        if output.percent or output.side:
+        if output.percent:
             deadline = min(deadline, self.pose_ns + 300_000_000,
                            self.loc.get("stamp_ns", 0) + 500_000_000)
         msg = ActuatorCommand(computed_at=stamp(now), valid_until=stamp(deadline),
             direction=getattr(ActuatorCommand, output.direction), speed_percent=output.percent,
-            mode=ActuatorCommand.BOTH, thrust_enabled=bool(output.side), thrust_percent=float(output.side))
+            mode=ActuatorCommand.BACK if output.direction in ("LEFT", "RIGHT") else ActuatorCommand.FRONT)
         self.preview.publish(msg)
         if self.lease:
             self.lease.publish(msg)
 
     def _stop(self, phase, reason, kind=""):
-        if self.phase == "PLANNING":
-            if self.future is not None:
-                self.future.cancel()
-                self.future = None
-            self.plan_key = None
         self.track_last = None
         self._command(Output())
         if self.lease:
@@ -337,13 +307,20 @@ class PatrolNode(Node):
             self._halt(error)
             return
         if self.phase == "PLANNING":
-            self._finish_planning()
+            self._prepare()
+            if self.future is None:
+                if self.route is None:
+                    self._halt(self.plan_error)
+                else:
+                    ok, reason = self._begin_motion(False)
+                    if not ok:
+                        self._halt(reason)
             return
         if self.phase == "PATROLLING":
             try:
-                output = self.mission.update(self.pose, time.monotonic())
+                output = self.mission.update(self.pose)
             except ValueError as exc:
-                self._halt(str(exc))
+                self._stop("CANCELLED", str(exc))
                 return
             position = self.pose[:2]
             if self.track_last is None:
@@ -382,7 +359,7 @@ class PatrolNode(Node):
             phase=self.phase, reason=self.reason, run_id=self.run_id, output_enabled=self.live,
             can_start=not blockers, start_blockers=blockers, can_resume=not resume, resume_blockers=resume,
             resume_sequence=self.resume_sequence, pause_kind=self.pause_kind, completed_at_ns=self.completed,
-            plan_id=self.plan_id, lane_spacing_m=self.spacing, completion_scope="area_patrol",
+            plan_id=self.plan_id, water_source=self.grid.source, lane_spacing_m=self.spacing, completion_scope="area_patrol",
             reachable_m2=(m.region_cells if m else self.plan_cells if self.route else 0)*self.grid.res**2,
             lanes_done=m.finished_lanes if m else 0,
             lane_count=m.total_lanes if m else preview_lanes, preview_lane_count=preview_lanes,
