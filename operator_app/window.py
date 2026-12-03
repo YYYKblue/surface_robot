@@ -291,12 +291,32 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
 
     def _build_task(self, parent):
         box = QVBoxLayout(parent); box.setContentsMargins(4, 8, 4, 8)
+        self.map_status = QLabel("地图：等待加载")
+        self.map_status.setWordWrap(True); box.addWidget(self.map_status)
+        self.locate_button = QPushButton("开始定位")
+        self.locate_button.clicked.connect(lambda: self._send_request("mapping", action="locate",
+            session_id=self.telemetry["runtime"]["session_id"]))
+        box.addWidget(self.locate_button)
+        self.pose_button = QPushButton("设置初始位置和船头方向")
+        self.pose_button.setCheckable(True)
+        self.pose_button.toggled.connect(self._pick_pose)
+        box.addWidget(self.pose_button)
+        self.pose_hint = QLabel("点击地图并拖动箭头指定船头方向")
+        self.pose_hint.setWordWrap(True); box.addWidget(self.pose_hint)
+        self.publish_pose_button = QPushButton("发布初始位姿")
+        self.publish_pose_button.clicked.connect(self._publish_pose)
+        box.addWidget(self.publish_pose_button)
+        self.localization_status = QLabel("定位：等待状态")
+        self.localization_status.setWordWrap(True); box.addWidget(self.localization_status)
         box.addWidget(QLabel("自动任务类型"))
         self.task_combo = QComboBox()
         for kind in ("rectangle", "l", "area_patrol"):
             self.task_combo.addItem(TASK_NAMES[kind], kind)
         self.task_combo.currentIndexChanged.connect(self._refresh_controls)
         box.addWidget(self.task_combo)
+        self.enable_task_button = QPushButton("启用所选功能")
+        self.enable_task_button.clicked.connect(self._enable_task)
+        box.addWidget(self.enable_task_button)
         self.speed_label = QLabel("清洗速度 · 沿墙前进辅助输出")
         box.addWidget(self.speed_label)
         speed_row = QHBoxLayout()
@@ -340,19 +360,6 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         row.addWidget(self.spacing_apply)
         box.addWidget(self.spacing_panel)
         self.last_patrol_spacing = None
-        self.map_status = QLabel("地图：等待加载")
-        self.map_status.setWordWrap(True); box.addWidget(self.map_status)
-        self.pose_button = QPushButton("设置初始位置和船头方向")
-        self.pose_button.setCheckable(True)
-        self.pose_button.toggled.connect(self._pick_pose)
-        box.addWidget(self.pose_button)
-        self.pose_hint = QLabel("点击地图并拖动箭头指定船头方向")
-        self.pose_hint.setWordWrap(True); box.addWidget(self.pose_hint)
-        self.publish_pose_button = QPushButton("发布初始位姿")
-        self.publish_pose_button.clicked.connect(self._publish_pose)
-        box.addWidget(self.publish_pose_button)
-        self.localization_status = QLabel("定位：等待状态")
-        self.localization_status.setWordWrap(True); box.addWidget(self.localization_status)
         self.conditions = QLabel("等待启动条件")
         self.conditions.setWordWrap(True); box.addWidget(self.conditions)
         self.task_status = QLabel("待启动")
@@ -459,6 +466,12 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             self.status_bar.setText("操作未发送：队列已满")
         self._refresh_controls()
 
+    def _enable_task(self):
+        if self.enable_task_button.isEnabled():
+            self._stop("enable_task")
+            self._send_request("mapping", action="enable_task", task_type=self.task_combo.currentData(),
+                               session_id=self.telemetry["runtime"]["session_id"])
+
     def _refresh_controls(self, *args):
         self.network_latency.refresh()
         if self._processing_incoming:
@@ -518,7 +531,16 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             button.setEnabled(not locked)
         self.brush_button.setEnabled(not locked)
         self.thrust_button.setEnabled(not locked and packet.get("state", {}).get("allow_fifth_thruster") is True)
-        self.task_combo.setEnabled(fresh and operator and not busy and not local_pending and not selecting)
+        staged = "on_demand_tasks" in self.capabilities
+        loc_ready = packet.get("localization", {}).get("ready") is True
+        available = runtime.get("available_tasks", [])
+        choose = fresh and operator and not busy and not local_pending and not selecting
+        self.locate_button.setVisible(staged and runtime.get("mode") == "map")
+        self.locate_button.setEnabled(choose and runtime.get("phase") == "MAP_LOADED")
+        self.task_combo.setEnabled(choose and (not staged or loc_ready and bool(available)))
+        enabled_feature = kind in runtime.get("task_kinds", [])
+        self.enable_task_button.setVisible(staged and not enabled_feature)
+        self.enable_task_button.setEnabled(bool(staged and choose and loc_ready and kind in available and not enabled_feature))
         boost_supported = "cleaning_speed_v1" in self.capabilities
         speed = task.get("cleaning_speed")
         output = task.get("forward_boost_percent")
@@ -575,8 +597,9 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         for index in range(self.task_combo.count()):
             option = tasks.get(self.task_combo.itemData(index), {})
             item = self.task_combo.model().item(index)
-            item.setEnabled(option.get("fresh") is True)
-            item.setToolTip("; ".join(b.get("message", "") for b in option.get("start_blockers", [])))
+            item.setEnabled(self.task_combo.itemData(index) in available if staged else option.get("fresh") is True)
+            reason = runtime.get("feature_errors", {}).get(self.task_combo.itemData(index))
+            item.setToolTip(reason or "; ".join(b.get("message", "") for b in option.get("start_blockers", [])))
         self.pose_button.setEnabled(fresh and supported and operator and not local_pending and packet.get("can_set_initial_pose") is True)
         self.publish_pose_button.setEnabled(self.pose_button.isEnabled() and self.initial_pose is not None)
         if not self.pose_button.isEnabled() and selecting:
@@ -600,7 +623,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.task_buttons["cancel"].setEnabled(fresh and operator and cancellable and not stopping)
         loc = packet.get("localization", {})
         map_id = loc.get("map_id", "")
-        self.map_status.setText("地图：" + (map_id.rsplit("/", 1)[-1] if map_id else "未确认"))
+        self.map_status.setText("地图：" + (runtime.get("current_map") or map_id.rsplit("/", 1)[-1] or "未确认"))
         self.map_status.setToolTip(map_id)
         same_map = bool(map_id and map_id == task.get("map_id"))
         # Retain last known history on disconnect, without reusing it for controls.
@@ -623,7 +646,9 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.track_status.setText(f"{TASK_NAMES[kind]} · 本次任务历史轨迹：{count} 点{suffix}"
                                   + (" · 当前轨迹数据已过期" if not fresh or not task_fresh else "")
                                   if "task_tracks" in self.capabilities else "轨迹功能需要升级网关")
-        if not loc.get("fresh"):
+        if staged and runtime.get("phase") == "MAP_LOADED":
+            text = "定位：尚未启动"
+        elif not loc.get("fresh"):
             text = "定位：状态未收到或已过期"
         elif not loc.get("initial_pose_received"):
             text = "定位：请设置初始位姿"
@@ -649,6 +674,23 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             condition = "其他操作端持有控制权限"
         elif local_pending:
             condition = "操作处理中，等待机器人确认"
+        elif staged and not task_fresh:
+            if not runtime.get("current_map"):
+                condition = "请先在「建图与选图」中加载地图"
+            elif not loc_ready:
+                condition = ("点击「开始定位」，再设置初始位姿" if runtime.get("phase") == "MAP_LOADED"
+                             else "请设置初始位姿，等待定位稳定后选择功能")
+            elif "available_tasks" not in runtime:
+                condition = "正在检查当前地图支持的功能"
+            elif enabled_feature:
+                condition = "已启用的控制器状态未收到或已过期"
+            elif not available:
+                reasons = runtime.get("feature_errors", {})
+                condition = "\n".join(f"{TASK_NAMES[k]}：{reasons[k]}" for k in TASK_NAMES if k in reasons) or "当前地图没有可用功能"
+            elif kind in available:
+                condition = runtime.get("feature_errors", {}).get(kind) or "点击「启用所选功能」准备控制器"
+            else:
+                condition = runtime.get("feature_errors", {}).get(kind) or "当前地图不支持所选功能"
         elif patrol and task.get("can_start") and not patrol_spacing_ready:
             condition = "请先点击更新航线，确认当前间距"
         self.conditions.setText(condition)

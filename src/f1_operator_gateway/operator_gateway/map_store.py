@@ -67,6 +67,25 @@ class MapStore:
             raise ValueError("地图 PGM 无法解析")
         return meta, pixels
 
+    def display_map(self, name):
+        """Load the saved raster for the App before starting any ROS mode."""
+        import base64
+        import zlib
+        import numpy as np
+
+        meta, pixels = self.validate(name)
+        probability = np.arange(256, dtype=float) / 255.
+        if not meta.get("negate", 0):
+            probability = 1. - probability
+        palette = np.zeros(256, dtype=np.uint8)
+        palette[probability < float(meta["free_thresh"])] = 1
+        palette[probability > float(meta["occupied_thresh"])] = 2
+        data = palette[np.flipud(pixels)].tobytes()
+        height, width = pixels.shape
+        return dict(frame_id="map", width=width, height=height, resolution=float(meta["resolution"]),
+                    origin=dict(zip(("x", "y", "yaw"), map(float, meta["origin"]))), encoding="indexed8_zlib",
+                    data_zlib_base64=base64.b64encode(zlib.compress(data, 1)).decode("ascii"))
+
     def catalog(self):
         names = sorted({p.stem for p in self.root.iterdir()
                         if not p.name.startswith(".") and p.suffix in (".pbstream", ".yaml", ".pgm")})

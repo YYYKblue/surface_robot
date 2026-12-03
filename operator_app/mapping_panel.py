@@ -13,7 +13,7 @@ except ImportError:
     from map_canvas import MapCanvas
 
 PHASE_LABELS = {"IDLE": "待机", "STARTING": "启动中", "MAPPING": "建图中", "SAVING": "保存中",
-                "STOPPING": "退出当前模式", "LOCALIZATION": "地图定位", "ERROR": "模式异常"}
+                "MAP_LOADED": "地图已载入", "STOPPING": "退出当前模式", "LOCALIZATION": "地图定位", "ERROR": "模式异常"}
 
 
 class MappingPanel:
@@ -60,7 +60,7 @@ class MappingPanel:
             self.mapping_buttons[action] = button
             catalogue_actions.addWidget(button, index // 2, index % 2)
         box.addLayout(catalogue_actions)
-        note = QLabel("建图时使用手动控制探索。切换地图前先结束建图或取消清洗；加载后重新设置初始位姿。")
+        note = QLabel("建图时使用手动控制探索。切换地图前先结束建图或取消清洗；加载后到「自动任务」点击「开始定位」并设置初始位姿，定位稳定后选择功能。")
         note.setWordWrap(True); box.addWidget(note)
         box.addStretch()
 
@@ -127,7 +127,7 @@ class MappingPanel:
                            and entry["name"] != runtime.get("current_map")
                            and (not entry.get("recoverable") or bool(entry.get("snapshot_id"))))
             elif action == "unload":
-                enabled = enabled and "map_unload" in self.capabilities and mode in ("localization", "error")
+                enabled = enabled and "map_unload" in self.capabilities and mode in ("map", "localization", "error")
             elif action == "retry_export":
                 enabled = enabled and entry.get("recoverable", False)
             button.setEnabled(bool(enabled))

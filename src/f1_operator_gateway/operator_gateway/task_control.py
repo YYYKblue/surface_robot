@@ -78,7 +78,8 @@ class TaskControl:
         value = self._json_object(message)
         if getattr(self, "runtime_enabled", False):
             expected = self.runtime.get("current_map")
-            if (not self.runtime_accept_map or self.runtime["mode"] != "localization" or not expected
+            if (kind not in self.feature_processes or value.get("task_type") != kind
+                    or not self.runtime_accept_map or self.runtime["mode"] != "localization" or not expected
                     or value.get("map_id") != str(self.map_store.path(expected).with_suffix(""))
                     or type(value.get("stamp_ns")) is not int or value["stamp_ns"] < self.runtime_epoch_ns):
                 return

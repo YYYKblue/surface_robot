@@ -41,7 +41,7 @@ ros2 launch f1_operator_gateway operator_system.launch.py \
 
 参数：`workspace_root` 必填绝对路径；`map_timezone` 默认 `Asia/Shanghai`；`mapping_resolution` 默认 `0.05` m；可配置 `scan_topic`、`publish_lidar_tf`、`bridge_config`、`rectangle_config`、`l_config`、`localization_config`。`maps/` 不能是符号链接。`workspace_root/maps/.operator-runtime.lock` 防止同工作空间重复运行管理实例。
 
-`rectangle_config`、`l_config` 未指定或为空时，分别加载 `f1_pool_cleaning/config/pool_cleaning.yaml`、`f1_l_cleaning/config/l_cleaning.yaml`（均从 ROS 选中的包安装目录解析）。对当前地图支持的任务，显式配置路径必须是现有文件，否则地图启动失败并报告参数名和路径。该规则同时适用于 App 管理模式和直接 `operator_bringup` 启动，避免外层空参数使控制器跳过 YAML。`localization_config` 仍保留原有空值语义。标准清洗 YAML 中 `use_map_tf` 和 `require_localization_ready` 均为 `true`；运行时核查及本次故障原因见[部署排查](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
+`rectangle_config`、`l_config` 未指定或为空时，分别加载 `f1_pool_cleaning/config/pool_cleaning.yaml`、`f1_l_cleaning/config/l_cleaning.yaml`（均从 ROS 选中的包安装目录解析）。受管入口在定位稳定后检查各任务配置。配置文件缺失或开放墙段过短时，仅对应功能显示不可用。`localization_config` 仍保留原有空值语义。标准清洗 YAML 中 `use_map_tf` 和 `require_localization_ready` 均为 `true`；运行时核查及本次故障原因见[部署排查](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
 
 Nano 的 `deploy/f1-operator.service` 在启动前通过 `wait-operator-clock.py --offline-after 20` 优先等待 NTP 同步；20 秒后仍未同步则检查离线本地时间，要求日期合理且重新连续稳定 5 秒。离线时间不保证日历准确，脚本不会设置系统时间，目标机应通过 RTC 或已有持久化恢复机制建立时间。时间持续不稳定或日期无效时仍等待，可用 `journalctl -u f1-operator.service -f` 查看原因。运行中时间故障先撤销控制并尽力发送中性输出，再关闭桥接，以退出码 75 触发整个受管 launch 退出；systemd 重新检查时间后恢复为无地图待机，不恢复任务。600 秒内最多启动 5 次，超过限额后需排除故障再 reset-failed/start。服务模板开启串口及运动许可；直接 launch 没有启动检查和 systemd 自动恢复。详见[部署说明](../../DEPLOY_NANO.md#app-建图选图与开机服务)。
 
@@ -49,7 +49,7 @@ Nano 的 `deploy/f1-operator.service` 在启动前通过 `wait-operator-clock.py
 - 清洗运行/操作结果未确认时拒绝切换；在模式切换、保存操作前停止手动输出并等待租约交接。
 - 只停止本管理器启动的进程组。旧进程退出后等待 DDS 清除旧地图/节点，发现外部地图发布者或已知冲突节点则拒绝启动。
 - 切换时清除旧地图、TF 缓存、任务轨迹和定位状态，按新地图及会话时间过滤迟到状态。操作者在 App 或 RViz 提供本次定位的初始位姿。`operator_system.launch.py` 和 `operator_bringup.launch.py` 均默认启用融合，传 `use_rtk:=false` 可做纯雷达对照。Nano 由独立的 `f1-rtk.service` 开机采集。受管建图使用 WT102 时，在 `operator_system.launch.py` 传 `use_wt102_heading:=true`，可选 `wt102_port:=/dev/ttyTHS1`。建图和选图定位都会继承该参数。App 单独显示地理参考、传感器状态和位姿来源；湖心推算有效时可保存岸线地图。保存的同名 `.track.json` 记录船中心地图坐标、航向、时间戳、来源和分段编号，预览和实时航迹按段绘制。[WT102 建图与回放](../f1_mapping_bringup/README.md#wt102-航向辅助)
-- 子模式任一进程退出会结束整组模式，网关报告错误；网关/bridge 退出时系统入口关闭。常驻网关不会因正常结束建图而退出。
+- 每个启用的功能有独立进程组。组内节点退出会关闭该功能，网关报告具体日志。卸载或换图会收回当前会话的所有子进程。
 - 目录扫描、预览、几何推导、进程等待和栅格导出在后台工作线程执行；Cartographer WriteState 使用 ROS 异步服务，不阻塞手动控制超时检查。
 
 ### 地图文件与恢复
@@ -62,13 +62,13 @@ App 使用现有建图、保存和选图按钮。网关检查普通扫描 `/pavo
 
 三份文件校验后以不覆盖已有文件的方式发布到 `maps/`，YAML 写入同名 PGM 的相对路径。目录列表拒绝不完整三件套；发布并非三个文件的单一文件系统事务，突然掉电可能留下不可用条目，原快照仍可供检查。快照文件在导出失败时保留，App 显示“待导出”，可重试；重新启动网关仍可发现保留快照。写状态服务长时间无响应时显示“结果待确认”，保持操作锁定而不重复发起写入。
 
-“保存快照”不结束轨迹，也不承诺闭环已完成；“保存并结束”三件套成功后才退出。地图列表的完整性校验不等于 Cartographer 内容和现场地图质量验收；加载时继续由 Cartographer 和已有几何推导校验，失败不会自动开始任务。
+“保存快照”不结束轨迹，也不承诺闭环已完成；“保存并结束”三件套成功后才退出。地图列表的完整性校验不等于 Cartographer 内容和现场地图质量验收；载入时读取原分辨率栅格，开始定位时由 Cartographer 读取冻结状态。定位就绪后才检查任务几何。
 
 运行日志：`workspace_root/log/operator_runtime/<session_id>.log`；失败导出日志在对应 `.snapshot-<id>/export.log`。未保存地图不跨进程重启恢复。
 
 ### 建图与地图协议
 
-保持 `f1-operator-v1`，受管入口的 `hello.capabilities` 增加 `mapping` 和 `map_catalog`。
+保持 `f1-operator-v1`，受管入口的 `hello.capabilities` 增加 `mapping` 、`map_catalog` 和 `on_demand_tasks`。
 
 ```json
 {"op":"mapping","action":"start","request_id":"r1"}
@@ -76,7 +76,11 @@ App 使用现有建图、保存和选图按钮。网关检查普通扫描 `/pavo
 {"op":"mapping","action":"list","request_id":"r3"}
 {"op":"mapping","action":"preview","name":"一号池","request_id":"r4"}
 {"op":"mapping","action":"load","name":"一号池","request_id":"r5"}
+{"op":"mapping","action":"locate","session_id":"当前地图会话","request_id":"r6"}
+{"op":"mapping","action":"enable_task","session_id":"当前地图会话","task_type":"area_patrol","request_id":"r7"}
 ```
+
+载入成功进入 `MAP_LOADED`。点击“开始定位”后提交初始位姿。定位就绪后，`runtime.available_tasks` 列出可选类型，`feature_errors` 给出不可用原因，`task_kinds` 列出已启用的功能。启用控制器后仍需单独发送任务开始命令。功能日志位于 `log/operator_runtime/<session_id>-<task_type>.log`。
 
 其他动作：`save`（保存继续）、`discard`（必须 `confirm:true`）、`retry_export`（同名待导出快照）。每个请求必须有 `request_id`，沿用每客户端去重、单活动控制端、请求结果语义。`list/preview` 可由观察端读取。新连接不自动重发旧请求。
 

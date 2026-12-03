@@ -67,12 +67,22 @@ def decode(raw):
         return {"op": op, "reason": reason}
     if op == "mapping":
         action = packet.get("action")
-        if action not in {"start", "save", "save_end", "discard", "list", "preview", "load", "retry_export", "delete", "unload"}:
+        if action not in {"start", "save", "save_end", "discard", "list", "preview", "load", "retry_export", "delete", "unload", "locate", "enable_task"}:
             raise ValueError("invalid mapping action")
         request_id = packet.get("request_id")
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 80:
             raise ValueError("mapping requires request_id")
         result = dict(op=op, action=action, request_id=request_id)
+        if action in ("locate", "enable_task"):
+            session = packet.get("session_id")
+            if not isinstance(session, str) or not 1 <= len(session) <= 80:
+                raise ValueError("current map session_id required")
+            result["session_id"] = session
+        if action == "enable_task":
+            kind = packet.get("task_type")
+            if kind not in ("rectangle", "l", "area_patrol"):
+                raise ValueError("enable_task requires task_type and current session_id")
+            result["task_type"] = kind
         if action in {"save", "save_end", "preview", "load", "retry_export", "delete"}:
             from .map_store import MapStore
             result["name"] = MapStore.name(packet.get("name", ""))

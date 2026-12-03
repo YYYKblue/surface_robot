@@ -88,25 +88,35 @@ def test_manual_coalescing_preserves_all_discrete_commands(app):
     assert worker.send_packet(pose) is False  # Explicit failure, never silent loss.
 
 
+def enable_mock_feature(window, kind):
+    wait_until(lambda: bool(window.telemetry) and window.locate_button.isEnabled())
+    assert not window.pose_button.isEnabled()
+    window.locate_button.click()
+    wait_until(lambda: window.pose_button.isEnabled())
+    assert not window.task_combo.isEnabled()
+    assert not window.enable_task_button.isEnabled()
+    window.pose_button.setChecked(True)
+    window._pose_selected(dict(x=1., y=1., yaw=0., map_revision=1))
+    window._publish_pose()
+    wait_until(lambda: window.task_combo.isEnabled(), timeout=4.)
+    window.task_combo.setCurrentIndex(window.task_combo.findData(kind))
+    window.enable_task_button.click()
+    wait_until(lambda: window.telemetry["tasks"][kind]["fresh"] and not window.pending_requests)
+    assert all(not task["fresh"] for k, task in window.telemetry["tasks"].items() if k != kind)
+
+
 @pytest.mark.parametrize("kind, edge_count", [("l", 2), ("rectangle", 4)])
 def test_mock_workflow_localization_start_completion_and_stale_gate(app, kind, edge_count):
     window = OperatorWindow("unused", mock=True)
     window.show()
     try:
-        wait_until(lambda: bool(window.telemetry) and window.cleaning_speed_slider.isEnabled())
-        window.task_combo.setCurrentIndex(window.task_combo.findData(kind))
+        enable_mock_feature(window, kind)
         assert window.cleaning_speed_slider.isEnabled()
         window.cleaning_speed_slider.setValue(75)
         window.cleaning_speed_slider.sliderReleased.emit()
         wait_until(lambda: window.telemetry["tasks"][kind]["cleaning_speed"] == 75 and not window.pending_requests)
         assert window.cleaning_speed_slider.value() == 75
         assert window.telemetry["tasks"][kind]["forward_boost_percent"] == 38
-        assert not window.task_buttons["start"].isEnabled()
-        window.pose_button.setChecked(True)
-        window._pose_selected(dict(x=1., y=1., yaw=0., map_revision=1))
-        assert window.publish_pose_button.isEnabled()
-        window._publish_pose()
-        assert not window.task_buttons["start"].isEnabled()
         wait_until(lambda: window.task_buttons["start"].isEnabled(), timeout=4.)
         assert window.task_buttons["start"].isEnabled()
         window._task("start")
@@ -438,7 +448,10 @@ def test_mapping_catalog_save_load_and_text_input_never_drives(app):
         window._mapping_action('load')
         QTest.qWait(300)
         assert window.telemetry['runtime']['current_map'] == '测试池'
-        assert window.pose_button.isEnabled()
+        assert window.telemetry['runtime']['phase'] == 'MAP_LOADED'
+        assert window.locate_button.isEnabled() and not window.pose_button.isEnabled()
+        window.locate_button.click()
+        wait_until(window.pose_button.isEnabled)
         assert not window.task_buttons['start'].isEnabled()
         window._mapping_action('preview')
         QTest.qWait(250)
@@ -838,8 +851,7 @@ def test_area_patrol_mock_preview_spacing_execution(app):
     window = OperatorWindow("unused", mock=True)
     window.show()
     try:
-        wait_until(lambda: "area_patrol" in window.telemetry.get("tasks", {}))
-        window.task_combo.setCurrentIndex(window.task_combo.findData("area_patrol"))
+        enable_mock_feature(window, "area_patrol")
         wait_until(lambda: window.spacing_panel.isEnabled())
         assert window.spacing_input.value() == .80
         window.spacing_input.setValue(.30)
@@ -849,9 +861,6 @@ def test_area_patrol_mock_preview_spacing_execution(app):
         plan = window.canvas.task_overlay["patrol_plan"]
         assert len(plan["points"]) == 12
         assert window.cleaning_speed_slider.isHidden()
-        window.pose_button.setChecked(True)
-        window._pose_selected(dict(x=1., y=1., yaw=0., map_revision=1))
-        window._publish_pose()
         wait_until(lambda: window.task_buttons["start"].isEnabled(), timeout=4.)
         window.spacing_input.setValue(.35)
         assert not window.task_buttons["start"].isEnabled()

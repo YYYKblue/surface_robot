@@ -203,7 +203,7 @@ class OperatorGateway(RuntimeControl, TaskControl, Node):
                 "session_id": self.diagnostic_history.session,
                 "drive_output": self._drive_output(),
                 "client_id": client_id, "capabilities": ["task_selection", "initial_pose", "start_conditions", "task_stop", "task_resume", "task_tracks", "diagnostic_history", "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "compact_stream_v1", "indexed8_map", "continuous_drive_percent_v1"]
-                    + (["mapping", "map_catalog", "map_delete", "map_unload"] if self.runtime_enabled else [])})
+                    + (["mapping", "map_catalog", "map_delete", "map_unload", "on_demand_tasks"] if self.runtime_enabled else [])})
             if self.map_data:
                 self.hub.send(client_id, self._map_packet())
             self.hub.send(client_id, {"type": "diagnostics", "diagnostics": self.diagnostic_history.view()})

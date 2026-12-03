@@ -85,7 +85,7 @@ Nano 的雷达和 RTK 分别由 `pavo2-scan.service`、`f1-rtk.service` 开机�
 
 受管入口通过 `runtime.py`、`managed_process.py` 和 `operator_mode.launch.py` 管理“待机／建图／固定地图定位与清洗”。建图和定位互斥，加载地图后重新发布初始位姿。地图导出由 `map_store.py` 保存同名 `.pbstream/.yaml/.pgm`，临时快照和日志的恢复规则见[网关说明](../src/f1_operator_gateway/README.md#地图文件与恢复)。
 
-App 加载地图的启动链为 `operator_system.launch.py → runtime.py → operator_mode.launch.py → operator_bringup.launch.py`，最后启动共享定位及地图支持的清洗控制器；bridge 和网关沿用常驻实例。矩形 `/pool_controller` 与开放多边 `/l_controller` 是独立进程，各自读取 TF、检查反馈并上报任务状态；App 切换任务类型只是选择对应的任务状态和操作接口。
+机器人 A 的受管网关先读取保存的地图并进入 `MAP_LOADED`。操作者点击“开始定位”后，`operator_mode.launch.py` 启动固定地图定位，等待初始位姿。定位稳定后在后台检查地图与任务参数。操作者启用某项功能时，网关单独拉起对应控制器进程组，准备就绪后可独立发起任务。bridge 和网关跨阶段常驻。
 
 同一机器人仅启动一套 bridge 和地图/定位发布链。默认 launch 的 `output_enabled=false`；`pool_nano` 快捷脚本默认传 `true`，仓库 `f1-operator.service` 模板也设置 `F1_OUTPUT_ENABLED=true`。预览时要在使用的入口明确核对该值。所有入口均等待操作请求，不会仅因启动就自动清洗。
 

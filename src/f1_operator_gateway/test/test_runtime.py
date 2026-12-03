@@ -17,6 +17,8 @@ class RuntimeGateway(RuntimeControl, Gateway):
         self.runtime_enabled = True
         self.runtime = dict(mode='idle', phase='IDLE', current_map='', session_id='', last_saved=None)
         self.runtime_pending = self.runtime_process = None
+        self.feature_processes = {}
+        self.catalog_future = None
         self.runtime_accept_map = False
         self.runtime_epoch_ns = 0
         self.runtime_scan_received = time.monotonic()
@@ -233,3 +235,90 @@ def test_lake_snapshot_without_echo_keeps_track_on_export_retry(node, monkeypatc
     assert node.map_store.preview('lake')['survey'] == [[[0., 0.], [1., 0.], [2., 0.]], [[9., 1.]]]
     node.map_store.delete('lake')
     assert not node.map_store.path('lake', '.track.json').exists()
+
+
+def test_short_wall_blocks_only_open_cleaning_after_localization(node, tmp_path, monkeypatch):
+    from f1_pool_cleaning.synthetic_map import l_map
+    from operator_gateway import runtime
+
+    path = l_map(node.map_store.root)
+    path.with_suffix(".pbstream").write_bytes(b"fixture-state")
+    path.with_suffix(".track.json").write_text(
+        '{"frame_id":"map","fields":["x","y"],"samples":[[-10,1],[-9,1],[-9,1.5]]}')
+    # Recorded failure condition with a field override of the extracted route.
+    config = tmp_path / "field.yaml"
+    config.write_text("l_controller:\n  ros__parameters:\n    route_xy: [0., 0., 2., 0., 2., 0.65]\n")
+    node.params["l_config"] = str(config)
+    launched = []
+    def spawn(command, log):
+        launched.append(command)
+        return SimpleNamespace(alive=lambda: True, stop=lambda: None, log_path=str(log))
+    monkeypatch.setattr(runtime, "ManagedProcess", spawn)
+    node._runtime_request("app", request("load", name=path.stem))
+    tick_until(node, lambda: node.runtime_pending is None)
+    assert node.runtime["phase"] == "MAP_LOADED" and not launched and node.map_data
+    session = node.runtime["session_id"]
+    node._runtime_request("app", request("enable_task", task_type="area_patrol", session_id=session))
+    assert not node.sent[-1]["success"] and node.catalog_future is None
+
+    node._runtime_request("app", request("locate", session_id=session))
+    tick_until(node, lambda: node.runtime_pending["stage"] == "ready")
+    node.map_data = dict(node.map_data)
+    node.localization = dict(map_id=str(path.with_suffix("")), stamp_ns=time.time_ns(), ready=False)
+    node.localization_received = time.monotonic()
+    tick_until(node, lambda: node.runtime_pending is None)
+    assert node.runtime["phase"] == "LOCALIZATION" and len(launched) == 1
+    node._runtime_tick()
+    assert node.catalog_future is None
+    node.localization.update(ready=True, state="LOCALIZATION_READY", stamp_ns=time.time_ns())
+    node.localization_received = time.monotonic()
+    tick_until(node, lambda: "available_tasks" in node.runtime)
+    assert "area_patrol" in node.runtime["available_tasks"] and "l" not in node.runtime["available_tasks"]
+    reason = node.task_unavailable_reasons["l"]
+    assert all(detail in reason for detail in ("edge_1", "0.650", "0.700"))
+    node._runtime_request("app", request("enable_task", request_id="bad", task_type="l", session_id=session))
+    assert not node.sent[-1]["success"] and node.sent[-1]["message"] == reason
+    assert len(launched) == 1 and node.runtime["session_id"] == session
+
+
+def test_failed_localization_keeps_loaded_raster_and_allows_retry(node, monkeypatch):
+    triplet(node.map_store.root, "map1")
+    node._runtime_request("app", request("load", name="map1"))
+    tick_until(node, lambda: node.runtime_pending is None)
+    session = node.runtime["session_id"]
+    raster = node.map_data.copy()
+    stopped = []
+    monkeypatch.setattr("operator_gateway.runtime.ManagedProcess", lambda *args:
+                        SimpleNamespace(alive=lambda: False, stop=lambda: stopped.append(True)))
+    node._runtime_request("app", request("locate", session_id=session))
+    tick_until(node, lambda: node.runtime_pending is None)
+    assert stopped == [True] and not node.sent[-1]["success"]
+    assert node.runtime["phase"] == "MAP_LOADED" and node.runtime["session_id"] == session
+    assert node.map_data["data_zlib_base64"] == raster["data_zlib_base64"]
+    assert node.map_data["revision"] > raster["revision"] and node.runtime_process is None
+
+
+def test_failed_feature_process_leaves_localization_available(node):
+    session = "active-map"
+    node.runtime.update(mode="localization", phase="LOCALIZATION", current_map="map1", session_id=session,
+                        available_tasks=["area_patrol"], task_kinds=[])
+    node.runtime_process = SimpleNamespace(alive=lambda: True, stop=lambda: pytest.fail("localization stopped"))
+    child = SimpleNamespace(alive=lambda: False, stop=lambda: None, log_path="feature.log")
+    node.feature_processes["area_patrol"] = child
+    node.runtime_pending = dict(client="app", packet=request("enable_task", task_type="area_patrol", session_id=session),
+                                stage="feature_ready", since=time.monotonic())
+    tick_until(node, lambda: node.runtime_pending is None)
+    assert not node.sent[-1]["success"] and "feature.log" in node.sent[-1]["message"]
+    assert node.runtime["phase"] == "LOCALIZATION" and node.runtime["session_id"] == session
+    assert node.runtime_process.alive() and not node.feature_processes
+
+
+def test_invalid_patrol_track_only_blocks_patrol(tmp_path):
+    from f1_pool_cleaning.synthetic_map import rectangle_map
+    from operator_gateway.task_catalog import TASK_CONFIGS, task_catalog
+
+    path = rectangle_map(tmp_path)
+    path.with_suffix(".track.json").write_text('{"frame_id":"wrong-map"}')
+    errors = task_catalog(str(path), dict.fromkeys(TASK_CONFIGS, ""))
+    assert "frame_id must be map" in errors["area_patrol"]
+    assert "rectangle" not in errors

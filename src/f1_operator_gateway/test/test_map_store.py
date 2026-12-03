@@ -138,3 +138,14 @@ def test_unwritable_track_releases_reservation(tmp_path, monkeypatch):
         store.reserve('survey', [(1, 0., 0., .1, 'lidar', 0)])
     assert not list(store.root.iterdir())
     assert store.reserve('survey')['name'] == 'survey'
+
+
+def test_display_uses_full_saved_extent_and_ros_row_order(tmp_path):
+    import base64
+    import zlib
+    store = MapStore(tmp_path)
+    triplet(store.root, "orient")
+    packet = store.display_map("orient")
+    assert (packet["width"], packet["height"], packet["resolution"]) == (2, 2, .05)
+    assert packet["origin"] == dict(x=1., y=2., yaw=0.) and packet["frame_id"] == "map"
+    assert list(zlib.decompress(base64.b64decode(packet["data_zlib_base64"]))) == [0, 1, 2, 1]

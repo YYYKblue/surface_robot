@@ -38,10 +38,11 @@ def test_real_mapping_save_reconnect_and_load_without_hardware(tmp_path, monkeyp
     scan.angle_max = scan.angle_min + 359 * scan.angle_increment
     scan.range_min, scan.range_max, scan.scan_time = .1, 15., .02
     started = time.monotonic()
+    fixed_yaw = []
     def publish():
         # Rotate the sensor in a fixed rectangular room. Identical stationary
         # scans are intentionally rejected by Cartographer's motion filter.
-        yaw = (time.monotonic() - started) * .5
+        yaw = fixed_yaw[0] if fixed_yaw else (time.monotonic() - started) * .5
         scan.ranges = [min(3/max(abs(math.cos(scan.angle_min+i*scan.angle_increment+yaw)), 1e-6),
                            2/max(abs(math.sin(scan.angle_min+i*scan.angle_increment+yaw)), 1e-6)) for i in range(360)]
         scan.header.stamp = peer.get_clock().now().to_msg()
@@ -98,6 +99,9 @@ def test_real_mapping_save_reconnect_and_load_without_hardware(tmp_path, monkeyp
             await send(ws, dict(op='hello', client='mapping-reconnect'))
             reconnected = await until(ws, lambda p: p.get('runtime', {}).get('session_id') == session)
             assert reconnected['runtime']['mode'] == 'mapping'
+            fixed_yaw.append((time.monotonic() - started) * .5)
+            await asyncio.sleep(.5)
+            seed = (await until(ws, lambda p: p.get("pose") is not None))["pose"]
             await send(ws, dict(op='mapping', action='save_end', name='测试池', request_id='save'))
             saved = await until(ws, lambda p: p.get('request_id') == 'save' and not p.get('pending'), seconds=60)
             assert saved['success'], saved
@@ -108,11 +112,33 @@ def test_real_mapping_save_reconnect_and_load_without_hardware(tmp_path, monkeyp
             await send(ws, dict(op='mapping', action='load', name='测试池', request_id='load'))
             loaded = await until(ws, lambda p: p.get('request_id') == 'load', seconds=45)
             assert loaded['success'], loaded
+            loaded_map = await until(ws, lambda p: p.get('runtime', {}).get('phase') == 'MAP_LOADED')
+            assert loaded_map['runtime']['map_available'] and not loaded_map['can_set_initial_pose']
+            names = peer.get_node_names()
+            assert not {'pool_localization_manager', 'l_controller', 'pool_controller', 'area_patrol'}.intersection(names)
+            await send(ws, dict(op='mapping', action='locate', session_id=loaded_map['runtime']['session_id'],
+                                request_id='locate'))
+            locating = await until(ws, lambda p: p.get('request_id') == 'locate')
+            assert locating['success'], locating
             status = await until(ws, lambda p: p.get('runtime', {}).get('phase') == 'LOCALIZATION')
+            assert not {'l_controller', 'pool_controller', 'area_patrol'}.intersection(peer.get_node_names())
             assert status['runtime']['current_map'] == '测试池'
             assert not status['localization']['ready'] and status['can_set_initial_pose']
             assert status['runtime']['session_id'] != session
             assert all(not t['can_start'] for t in status['tasks'].values())
+            await send(ws, dict(op="initial_pose", request_id="seed", map_revision=gateway.map_revision,
+                                x=seed["x"], y=seed["y"], yaw=seed["yaw"]))
+            assert (await until(ws, lambda p: p.get("request_id") == "seed"))["success"]
+            eligible = await until(ws, lambda p: "area_patrol" in p.get("runtime", {}).get("available_tasks", []))
+            assert eligible["localization"]["ready"] and not eligible["tasks"]["area_patrol"]["fresh"]
+            await send(ws, dict(op="mapping", action="enable_task", task_type="area_patrol",
+                                session_id=eligible["runtime"]["session_id"], request_id="enable"))
+            enabled = await until(ws, lambda p: p.get("request_id") == "enable")
+            assert enabled["success"], enabled
+            patrol = await until(ws, lambda p: p.get("tasks", {}).get("area_patrol", {}).get("fresh"))
+            assert patrol["tasks"]["area_patrol"]["phase"] == "IDLE"
+            assert set(patrol["runtime"]["task_kinds"]) == {"area_patrol"}
+            assert not {"l_controller", "pool_controller"}.intersection(peer.get_node_names())
             # Re-enter SLAM from a loaded map; retire old TF/controllers first.
             await send(ws, dict(op='mapping', action='start', request_id='second-start'))
             restarted = await until(ws, lambda p: p.get('request_id') == 'second-start')

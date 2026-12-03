@@ -12,6 +12,7 @@ import uuid
 
 from .map_store import MapStore
 from .managed_process import ManagedProcess, export_map
+from .task_catalog import TASK_CONFIGS, task_catalog
 from .tracks import SurveyTrack, TaskTrack
 
 READ_ACTIONS = {"list", "preview"}
@@ -29,6 +30,8 @@ class RuntimeControl:
         self.survey_track = SurveyTrack()
         self.runtime_pending = None
         self.runtime_process = None
+        self.feature_processes = {}
+        self.catalog_future = None
         self.runtime_pool = None
         self.runtime_lock = None
         self.runtime_epoch_ns = 0
@@ -110,6 +113,11 @@ class RuntimeControl:
         self.survey_status = None
         self.survey_track = SurveyTrack()
         self._last_tracks = None
+        if self.catalog_future is not None:
+            self.catalog_future.cancel()
+            self.catalog_future = None
+        self.runtime.pop("available_tasks", None)
+        self.task_unavailable_reasons = {}
         self.patrol_plan = {}
         self.tf_buffer.clear()
         self.tasks, self.task_received = {}, {}
@@ -156,6 +164,11 @@ class RuntimeControl:
                     for kind in self.runtime.get("task_kinds", []):
                         if not self._source_fresh(self.tasks.get(kind, {}), self.task_received.get(kind, 0)):
                             raise ValueError("清洗控制器状态未确认，禁止切换模式")
+                if action == "locate" and (self.runtime["phase"] != "MAP_LOADED" or
+                                            packet["session_id"] != self.runtime["session_id"]):
+                    raise ValueError("请先加载要定位的地图")
+                if action == "enable_task":
+                    self._check_feature_request(packet)
                 if action in ("save", "save_end", "discard") and self.runtime["mode"] != "mapping":
                     raise ValueError("当前未处于建图模式")
                 if action in ("start", "load") and self.runtime["mode"] == "mapping":
@@ -165,7 +178,7 @@ class RuntimeControl:
                         raise ValueError("删除地图需要明确确认")
                     if packet["name"] == self.runtime.get("current_map"):
                         raise ValueError("请先卸载当前地图，再删除")
-                if action == "unload" and self.runtime["mode"] not in ("localization", "error", "idle"):
+                if action == "unload" and self.runtime["mode"] not in ("map", "localization", "error", "idle"):
                     raise ValueError("请先保存或放弃当前建图")
                 if action == "start" and not self._runtime_scan_fresh():
                     raise ValueError("雷达无新鲜有效扫描，请检查雷达状态")
@@ -206,23 +219,19 @@ class RuntimeControl:
         elif action == "preview":
             self._runtime_work(lambda: self.map_store.preview(packet["name"]), "preview")
         elif action == "load":
-            def prepare():
-                from f1_pool_cleaning.map_profile import profile
-                self.map_store.validate(packet["name"])
-                lake = self.get_parameter("use_wt102_heading").value and self.get_parameter("use_rtk").value
-                derived = profile(str(self.map_store.path(packet["name"])), allow_empty_water=lake)
-                kinds, errors = [], {}
-                if "area_patrol" in derived.errors:
-                    errors["area_patrol"] = derived.errors["area_patrol"]
-                else:
-                    kinds.append("area_patrol")
-                for kind, geometry, key in (("rectangle", derived.rectangle, "rectangle"), ("l", derived.route, "route")):
-                    if geometry is not None:
-                        kinds.append(kind)
-                    else:
-                        errors[kind] = derived.errors.get(key, "地图不支持该任务")
-                return kinds, errors
-            self._runtime_work(prepare, "prepared")
+            self._runtime_work(lambda: self.map_store.display_map(packet["name"]), "prepared")
+        elif action == "locate":
+            if self._runtime_conflicts():
+                raise ValueError("已有定位或任务节点，请等待其退出")
+            self.runtime_pending["saved_raster"] = self.map_data
+            self.runtime_epoch_ns = self.get_clock().now().nanoseconds
+            self.runtime_accept_map = True
+            self.runtime.update(mode="localization", phase="STARTING", message="正在启动定位")
+            self._runtime_launch("fixed_map", self.runtime["current_map"], "spawned")
+        elif action == "enable_task":
+            self._check_feature_request(packet)
+            kind = packet["task_type"]
+            self._runtime_launch(kind, self.runtime["current_map"], "feature_spawned")
         elif action == "start":
             self._runtime_switch()
         elif action == "discard":
@@ -244,7 +253,13 @@ class RuntimeControl:
         self.runtime_accept_map = False
         self.runtime.update(phase="STOPPING", message="正在退出当前模式")
         process = self.runtime_process
-        self._runtime_work(lambda: process.stop() if process else None, stage)
+        children = list(self.feature_processes.values())
+        def stop():
+            for child in children:
+                child.stop()
+            if process:
+                process.stop()
+        self._runtime_work(stop, stage)
 
     def _runtime_switch(self):
         if self.command_pending or self.task_locks or self.uncertain_tasks:
@@ -255,14 +270,15 @@ class RuntimeControl:
             self.runtime_pending.update(stage="stopped", future=None)
 
     def _runtime_spawn(self):
-        packet = self.runtime_pending["packet"]
-        mapping = packet["action"] == "start"
-        self.runtime.update(mode="mapping" if mapping else "localization", phase="STARTING",
-            session_id=uuid.uuid4().hex, current_map="" if mapping else packet["name"],
-            message="启动建图" if mapping else "加载定位地图", task_kinds=self.runtime_pending.get("task_kinds", []))
+        self.runtime.update(mode="mapping", phase="STARTING", session_id=uuid.uuid4().hex,
+                            current_map="", message="启动建图", task_kinds=[])
         self._runtime_reset()
+        self.runtime_accept_map = True
+        self._runtime_launch("mapping", "", "spawned")
+
+    def _runtime_launch(self, mode, name, stage):
         arguments = ["ros2", "launch", "f1_operator_gateway", "operator_mode.launch.py",
-                     "mode:=" + ("mapping" if mapping else "localization")]
+                     "mode:=" + mode]
         for key in ("scan_topic", "publish_lidar_tf", "use_rtk", "output_enabled",
                     "rectangle_config", "l_config", "patrol_config", "localization_config"):
             value = self.get_parameter(key).value
@@ -271,12 +287,55 @@ class RuntimeControl:
         arguments.append("resolution:=" + str(self.get_parameter("mapping_resolution").value))
         if self.get_parameter("use_wt102_heading").value:
             arguments.extend(["use_wt102_heading:=true", "wt102_port:=" + self.get_parameter("wt102_port").value])
-        if not mapping:
-            arguments.append("map:=" + str(self.map_store.path(packet["name"])))
-        self.runtime_accept_map = True
-        log = self.runtime_log / (self.runtime["session_id"] + ".log")
-        self.runtime["log_path"] = str(log)
-        self._runtime_work(lambda: ManagedProcess(arguments, log), "spawned")
+        if name:
+            arguments.append("map:=" + str(self.map_store.path(name)))
+        filename = self.runtime["session_id"]
+        if mode in TASK_CONFIGS:
+            filename += "-" + mode
+        log = self.runtime_log / (filename + ".log")
+        if stage == "spawned":
+            self.runtime["log_path"] = str(log)
+        self._runtime_work(lambda: ManagedProcess(arguments, log), stage)
+
+    def _check_feature_request(self, packet):
+        kind = packet["task_type"]
+        if (self.runtime["phase"] != "LOCALIZATION" or packet["session_id"] != self.runtime["session_id"]
+                or not self._localization_view()["ready"]):
+            raise ValueError("请先在当前地图完成定位")
+        if kind not in self.runtime.get("available_tasks", []):
+            raise ValueError(self.task_unavailable_reasons.get(kind, "正在检查地图支持的功能"))
+        if kind in self.feature_processes:
+            raise ValueError("该功能已启用")
+        names = {"rectangle": ("pool_controller", "pool_perception"), "l": ("l_controller", "l_perception"),
+                 "area_patrol": ("area_patrol",)}
+        if set(names[kind]).intersection(self.get_node_names()) or self.task_clients[kind]["start"].service_is_ready():
+            raise ValueError("已有同名任务节点或服务，请等待其退出")
+
+    def _update_features(self):
+        if self.runtime["phase"] != "LOCALIZATION":
+            return
+        for kind, process in list(self.feature_processes.items()):
+            if not process.alive():
+                self.task_unavailable_reasons[kind] = "功能进程退出，日志：" + process.log_path
+                self.tasks.pop(kind, None)
+                self.task_received.pop(kind, None)
+                self.runtime["task_kinds"].remove(kind)
+                del self.feature_processes[kind]
+                self.runtime_pool.submit(process.stop)
+        if "available_tasks" in self.runtime:
+            return
+        if self.catalog_future is None:
+            if self._localization_view()["ready"]:
+                path = str(self.map_store.path(self.runtime["current_map"]))
+                configs = {k: self.get_parameter(v[0]).value for k, v in TASK_CONFIGS.items()}
+                self.catalog_future = self.runtime_pool.submit(task_catalog, path, configs)
+        elif self.catalog_future.done():
+            try:
+                self.task_unavailable_reasons = self.catalog_future.result()
+            except Exception as exc:
+                self.task_unavailable_reasons = dict.fromkeys(TASK_CONFIGS, str(exc))
+            self.runtime["available_tasks"] = [k for k in TASK_CONFIGS if k not in self.task_unavailable_reasons]
+            self.catalog_future = None
 
     def _runtime_export(self, transaction):
         self.runtime_pending["transaction"] = transaction
@@ -310,7 +369,13 @@ class RuntimeControl:
                 self._stop_manual("runtime_process_exited")
                 self.runtime_accept_map = False
                 self.runtime.update(mode="error", phase="ERROR", message="地图进程退出，请检查日志后重新建图或选图")
+                for process in self.feature_processes.values():
+                    self.runtime_pool.submit(process.stop)
+                self.feature_processes.clear()
+                self.runtime["task_kinds"] = []
                 self._runtime_reset()
+            else:
+                self._update_features()
             return
         stage = pending["stage"]
         try:
@@ -339,21 +404,29 @@ class RuntimeControl:
                     if not future.done():
                         return
                     future.result()
+                self.feature_processes.clear()
                 self.runtime_process = None
                 # Wait for DDS discovery to remove old owners, rather than reusing their services.
                 pending.update(stage="clear_graph", since=time.monotonic())
                 self._runtime_reset()
                 return
             if stage == "clear_graph":
-                if self._runtime_conflicts():
+                action = pending["packet"]["action"]
+                # Rendering a saved raster claims no ROS publishers or services.
+                if action != "load" and self._runtime_conflicts():
                     if time.monotonic() - pending["since"] > 8:
                         raise RuntimeError("仍有建图、定位或清洗节点运行，未启动重复实例")
                     return
-                if pending["packet"]["action"] == "unload":
+                if action == "unload":
                     self.runtime.update(mode="idle", phase="IDLE", current_map="", task_kinds=[],
                                         session_id=uuid.uuid4().hex)
                     self._runtime_reset()
                     self._runtime_finish(True, "当前地图已卸载，返回待机")
+                elif action == "load":
+                    self.runtime.update(mode="map", phase="MAP_LOADED", current_map=pending["packet"]["name"],
+                                        session_id=uuid.uuid4().hex, task_kinds=[])
+                    self._show_saved_raster(pending.pop("raster"))
+                    self._runtime_finish(True, "地图已载入，可以开始定位")
                 else:
                     self._runtime_spawn()
                 return
@@ -362,16 +435,27 @@ class RuntimeControl:
                     raise RuntimeError("地图进程启动失败，日志：" + self.runtime["log_path"])
                 mapping = self.runtime["mode"] == "mapping"
                 ready = self.write_state_client.service_is_ready() if mapping else (
-                    self._source_fresh(self.localization, self.localization_received)
-                    and self.localization.get("map_id") == str(self.map_store.path(self.runtime["current_map"]).with_suffix(""))
-                    and self.map_data is not None
-                    and all(self._source_fresh(self.tasks.get(k, {}), self.task_received.get(k, 0))
-                            for k in self.runtime["task_kinds"]))
+                    self.map_data is not pending["saved_raster"] and self.map_data is not None
+                    and self._source_fresh(self.localization, self.localization_received)
+                    and self.initial_pose_client.service_is_ready())
                 if ready:
                     self.runtime["phase"] = "MAPPING" if mapping else "LOCALIZATION"
-                    self._runtime_finish(True, "建图已启动，请缓慢操船探索" if mapping else "地图已加载，请设置初始位姿")
+                    self._runtime_finish(True, "建图已启动，请缓慢操船探索" if mapping else "定位服务已就绪，请设置初始位姿")
                 elif time.monotonic() - pending["since"] > 30:
                     raise RuntimeError("地图进程就绪超时，日志：" + self.runtime["log_path"])
+                return
+            if stage == "feature_ready":
+                kind = pending["packet"]["task_type"]
+                process = self.feature_processes[kind]
+                if not process.alive() or time.monotonic() - pending["since"] > 30:
+                    reason = "功能启动失败或超时，日志：" + process.log_path
+                    self.task_unavailable_reasons[kind] = reason
+                    pending["feature_error"] = reason
+                    self._runtime_work(process.stop, "feature_stopped")
+                elif self._source_fresh(self.tasks.get(kind, {}), self.task_received.get(kind, 0)):
+                    self.runtime["task_kinds"].append(kind)
+                    self.task_unavailable_reasons.pop(kind, None)
+                    self._runtime_finish(True, "所选功能已启用，请检查启动条件")
                 return
             if stage == "writing":
                 future = pending["future"]
@@ -405,8 +489,21 @@ class RuntimeControl:
             elif stage == "preview":
                 self._runtime_finish(True, "地图预览已加载", preview=value, name=pending["packet"]["name"])
             elif stage == "prepared":
-                pending["task_kinds"], self.task_unavailable_reasons = value
+                pending["raster"] = value
                 self._runtime_switch()
+            elif stage == "locate_stopped":
+                self.runtime_process = None
+                self._restore_loaded_map(pending)
+                self._runtime_finish(False, pending["locate_error"])
+            elif stage == "feature_spawned":
+                self.feature_processes[pending["packet"]["task_type"]] = value
+                pending.update(stage="feature_ready", since=time.monotonic())
+            elif stage == "feature_stopped":
+                kind = pending["packet"]["task_type"]
+                self.feature_processes.pop(kind, None)
+                self.tasks.pop(kind, None)
+                self.task_received.pop(kind, None)
+                self._runtime_finish(False, pending["feature_error"])
             elif stage == "spawned":
                 self.runtime_process = value
                 pending.update(stage="ready", since=time.monotonic())
@@ -433,6 +530,15 @@ class RuntimeControl:
                                      saved=self.runtime["last_saved"] if stage == "saved_end" else None)
         except Exception as exc:
             message = str(exc)
+            if pending["packet"]["action"] == "locate" and "saved_raster" in pending and stage != "locate_stopped":
+                self.runtime_accept_map = False
+                if self.runtime_process:
+                    pending["locate_error"] = message
+                    self._runtime_work(self.runtime_process.stop, "locate_stopped")
+                else:
+                    self._restore_loaded_map(pending)
+                    self._runtime_finish(False, message)
+                return
             if pending.get("transaction"):
                 message += "；快照目录：" + pending["transaction"]["directory"]
             if self.runtime["phase"] in ("STARTING", "STOPPING") or stage in ("clear_graph", "ready"):
@@ -441,14 +547,25 @@ class RuntimeControl:
                 self._runtime_reset()
             self._runtime_finish(False, message)
 
+    def _restore_loaded_map(self, pending):
+        self._runtime_reset()
+        self.runtime.update(mode="map", phase="MAP_LOADED")
+        self._show_saved_raster(pending["saved_raster"])
+
+    def _show_saved_raster(self, raster):
+        self.map_revision += 1
+        self.map_data = dict(raster, revision=self.map_revision, runtime_session_id=self.runtime["session_id"])
+        self.hub.broadcast(dict(type="map", map=self.map_data, runtime_session_id=self.runtime["session_id"]))
+
     def _runtime_view(self):
         if not getattr(self, "runtime_enabled", False):
             return {}
         value = dict(self.runtime, busy=self._runtime_busy(), scan_fresh=self._runtime_scan_fresh(),
                      survey=self._survey_view(), map_available=self.map_data is not None, pose_fresh=self.pose is not None,
                      maps_directory=str(self.map_store.root))
+        value["feature_errors"] = dict(self.task_unavailable_reasons)
         value["target_map"] = value["current_map"]
-        if value["mode"] != "localization" or value["phase"] in ("STARTING", "STOPPING", "ERROR"):
+        if value["mode"] not in ("map", "localization") or value["phase"] in ("STOPPING", "ERROR"):
             value["current_map"] = ""
         pending = self.runtime_pending
         value["operation"] = dict(action=pending["packet"]["action"], request_id=pending["packet"]["request_id"],
@@ -465,6 +582,13 @@ class RuntimeControl:
                     self.runtime_process = pending["future"].result()
                 except Exception:
                     pass
+            if pending and pending["stage"] == "feature_spawned":
+                try:
+                    pending["future"].result().stop()
+                except Exception:
+                    pass
+            for process in self.feature_processes.values():
+                process.stop()
             if self.runtime_process:
                 self.runtime_process.stop()
             self.runtime_lock.close()

@@ -444,7 +444,7 @@ class SocketWorker(QThread):
         drive_output = dict(min=0, max=100, step=1, firmware_protocol_version=3, available=True)
         self._receive({"type": "hello", "client_id": "mock", "session_id": "mock-stream",
                        "drive_output": dict(drive_output), "capabilities": ["task_selection", "initial_pose",
-                       "start_conditions", "task_stop", "task_resume", "task_tracks", "mapping", "map_catalog", "map_delete", "map_unload",
+                       "start_conditions", "task_stop", "task_resume", "task_tracks", "mapping", "map_catalog", "map_delete", "map_unload", "on_demand_tasks",
                        "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "continuous_drive_percent_v1"]})
         control = dict(state="READY", connected=True, source="NANO", motion_authorized=False,
             connection_id="mock-serial", epoch=1, armed=True,
@@ -457,10 +457,11 @@ class SocketWorker(QThread):
         mock_map = {"resolution": .02, "width": 160, "height": 100,
             "frame_id": "map", "revision": 1, "origin": {"x": 0, "y": 0, "yaw": 0}, "data": [0]*16000}
         self._receive({"type": "map", "map": dict(mock_map), "runtime_session_id": "mock-session"})
-        runtime = dict(mode="localization", phase="LOCALIZATION", session_id="mock-session", current_map="模拟地图",
+        runtime = dict(mode="map", phase="MAP_LOADED", session_id="mock-session", current_map="模拟地图",
                        scan_fresh=True, pose_fresh=True, map_available=True, busy=False, message="模拟模式，不连接硬件",
                        maps_directory="模拟工作空间/maps", last_saved=None)
         catalog = [dict(name="模拟地图", valid=True, saved_at="模拟数据", reason="")]
+        enabled_tasks = set()
         initialized = None
         active = None
         started = None
@@ -522,7 +523,18 @@ class SocketWorker(QThread):
                         success, message = False, "请先停止清洗任务"
                     elif action == "list":
                         fields["maps"] = list(catalog)
+                    elif action == "locate" and runtime["mode"] == "map" and packet.get("session_id") == runtime["session_id"]:
+                        runtime.update(mode="localization", phase="LOCALIZATION")
+                        message = "定位服务已就绪，请设置初始位姿"
+                    elif action == "enable_task":
+                        kind = packet.get("task_type")
+                        if ready and packet.get("session_id") == runtime["session_id"] and kind in tasks:
+                            enabled_tasks.add(kind)
+                            message = "所选功能已启用，请检查启动条件"
+                        else:
+                            success, message = False, "请先在当前地图完成定位"
                     elif action == "unload" and runtime["mode"] != "mapping":
+                        enabled_tasks.clear()
                         initialized, ready = None, False
                         runtime.update(mode="idle", phase="IDLE", current_map="", session_id=uuid.uuid4().hex)
                         self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
@@ -534,6 +546,7 @@ class SocketWorker(QThread):
                     elif action == "preview":
                         fields.update(preview=mock_map, name=packet["name"])
                     elif action == "start" and runtime["mode"] != "mapping":
+                        enabled_tasks.clear()
                         initialized, ready = None, False
                         runtime.update(mode="mapping", phase="MAPPING", session_id=uuid.uuid4().hex, current_map="")
                         mock_map["revision"] += 1
@@ -556,8 +569,9 @@ class SocketWorker(QThread):
                         runtime.update(mode="idle", phase="IDLE")
                         self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
                     elif action == "load" and runtime["mode"] != "mapping":
+                        enabled_tasks.clear()
                         initialized, ready = None, False
-                        runtime.update(mode="localization", phase="LOCALIZATION", current_map=packet["name"], session_id=uuid.uuid4().hex)
+                        runtime.update(mode="map", phase="MAP_LOADED", current_map=packet["name"], session_id=uuid.uuid4().hex)
                         mock_map["revision"] += 1
                         self._receive(dict(type="map", map=dict(mock_map), runtime_session_id=runtime["session_id"]))
                         for task in tasks.values():
@@ -566,12 +580,14 @@ class SocketWorker(QThread):
                         mock_patrol(.8)
                     else:
                         success, message = False, "当前模式不支持此操作"
-                elif op == "initial_pose" and not occupied:
+                elif op == "initial_pose" and not occupied and runtime["mode"] == "localization":
                     initialized, ready = now, False
                     pose = {key: packet[key] for key in ("x", "y", "yaw")}
                 elif op == "task":
                     kind, action = packet["task_type"], packet["action"]
-                    if action == "set_lane_spacing" and kind == "area_patrol":
+                    if kind not in enabled_tasks:
+                        success, message = False, "请先启用所选功能"
+                    elif action == "set_lane_spacing" and kind == "area_patrol":
                         value = packet.get("spacing_m")
                         if type(value) not in (int, float) or not .10 <= value <= 10.:
                             success, message = False, "航线间距必须为 0.10–10 m"
@@ -685,7 +701,9 @@ class SocketWorker(QThread):
                     blockers.append(dict(code="localization", message="等待定位稳定"))
                 if occupied:
                     blockers.append(dict(code="phase", message="任务尚未结束，请继续或取消"))
-                task.update(fresh=True, can_start=not blockers, start_blockers=blockers,
+                if task["task_type"] not in enabled_tasks:
+                    blockers.append(dict(code="feature", message="请先启用所选功能"))
+                task.update(fresh=task["task_type"] in enabled_tasks, can_start=not blockers, start_blockers=blockers,
                             wall_fresh=ready, wall_valid=ready,
                             center_wall_distance_m=.35 if ready else None)
             if now - last_tracks >= .5:
@@ -700,8 +718,8 @@ class SocketWorker(QThread):
                     "ec": dict(status="ok", value=1000., temperature_c=26.5, salinity_ppm=500, tds_ppm=550),
                     "chlorine": dict(status="ok", value=.65),
                     "turbidity": dict(status="ok", value=3.25, temperature_c=21.9)},
-                pose=pose if runtime["mode"] != "idle" else None,
-                runtime=dict(runtime), tasks=json.loads(json.dumps({k: {field: value for field, value in t.items()
+                pose=pose if runtime["mode"] == "mapping" or initialized is not None else None,
+                runtime=dict(runtime, available_tasks=list(tasks) if ready else [], task_kinds=sorted(enabled_tasks)), tasks=json.loads(json.dumps({k: {field: value for field, value in t.items()
                     if field != "actual_track"} for k, t in tasks.items()})) if runtime["mode"] == "localization" else {}, task_busy=bool(occupied),
                 operation_pending=False, active_tasks=[occupied] if occupied else [], active_client="mock",
                 can_set_initial_pose=occupied is None and runtime["mode"] == "localization",
