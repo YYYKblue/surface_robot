@@ -52,7 +52,7 @@ python -m pip install -r operator_app_189/requirements.txt
 python main.py
 ```
 
-机器人A 的默认 IP 为 `192.168.1.188`，机器人B 的默认 IP 为 `192.168.1.189`。首次准备 Windows 环境时，第二条依赖安装命令会为 B 的摄像头安装 PyAV。使用 `python main.py --mock` 可离线体验两套界面，`--surface-only` 可仅打开所选机器人的水面端。兼容参数 `--url` 和 `--under-url` 只覆盖 A 的连接配置。
+机器人A 的默认 IP 为 `192.168.1.188`，机器人B 的默认 IP 为 `192.168.1.189`。A、B 的窗口都提供 Nano USB 摄像头和 G11 摄像头。USB 地址自动使用所选 Nano 的 `rtsp://<Nano>:8554/usb`，G11 默认使用 `rtsp://192.168.1.84:8554/stream=0`，地址可在面板中修改。使用 `python main.py --mock` 可离线体验两套界面，`--surface-only` 可仅打开所选机器人的水面端。兼容参数 `--url` 和 `--under-url` 只覆盖 A 的连接配置。
 
 本次清洗速度更新只使用源码命令行启动，不生成 exe。更新整个 `operator_app/` 后重新运行上述命令即可；指定 Nano（192.168.1.188）已完成接口包、控制器和网关的[部署](../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md#2026-11-16-nano-部署验证)；部署到其他设备时仍需同步更新这些包。使用 PySide6，也兼容开发环境中的 PyQt5。
 

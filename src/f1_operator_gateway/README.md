@@ -13,6 +13,10 @@
 
 Windows App 的[网络 RTT 显示](../../operator_app/README.md#windows--nano-网络延迟)使用当前 WebSocket 的标准 Ping/Pong，由 `websockets` 自动响应，不进入 ROS 操作队列，不刷新手动输入看门狗或租约。无需为此升级或重启网关；显示的绿 <100 ms、黄 100–<250 ms、红 ≥250 ms 是 App 提示线，不是新增控制门控，也不表示 ROS/串口反馈就绪。
 
+### Robot A USB 摄像头 RTSP
+
+Robot A 的独立 `robot-a-usb-camera.service` 以 `/dev/v4l/by-id/usb-Generic_USB_Camera_200901010001-video-index0` 为输入，通过 `rtsp://<Nano>:8554/usb` 提供 640×480、15 fps 的 H.264/TCP 视频。服务只在客户端连接时采集画面。Nano 部署时安装 GStreamer RTSP Server 和 H.264 编码插件，将 `deploy/robot-a-usb-camera.py` 安装到 `/usr/local/libexec/`，将 service 文件安装到 `/etc/systemd/system/`，再 `systemctl enable --now robot-a-usb-camera.service`。查看状态和日志使用 `systemctl status robot-a-usb-camera.service` 与 `journalctl -u robot-a-usb-camera.service`。
+
 ## 构建
 
 以下沿用 Nano 的复制安装模式。升级前确认无任务及手动控制，再停止 `f1-operator.service`；完成构建与检查后恢复服务，完整步骤见 [Nano 部署指南](../../DEPLOY_NANO.md#5-nano编译)。开发机使用其他安装模式时不要直接混用已有缓存。

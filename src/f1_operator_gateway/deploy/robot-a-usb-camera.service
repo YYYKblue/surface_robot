@@ -1,0 +1,14 @@
+[Unit]
+Description=Robot A USB camera RTSP stream
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nvidia
+SupplementaryGroups=video
+ExecStart=/usr/local/libexec/robot-a-usb-camera.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

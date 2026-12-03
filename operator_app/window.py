@@ -25,6 +25,8 @@ try:
     from .underwater import UnderwaterPanel
     from .network_latency import LatencyLabel
     from .water_dashboard import WaterDashboard
+    from .operator_app_189.camera import CameraPanel
+    from .operator_app_189.camera_address import usb_camera_url
 except ImportError:
     from map_canvas import MapCanvas
     from transport import SocketWorker
@@ -34,6 +36,8 @@ except ImportError:
     from underwater import UnderwaterPanel
     from network_latency import LatencyLabel
     from water_dashboard import WaterDashboard
+    from operator_app_189.camera import CameraPanel
+    from operator_app_189.camera_address import usb_camera_url
 
 
 class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
@@ -78,6 +82,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self._key_directions = {
             Qt.Key_W: "FORWARD", Qt.Key_A: "LEFT", Qt.Key_S: "REVERSE", Qt.Key_D: "RIGHT"
         }
+        self._closing = False
         QApplication.instance().installEventFilter(self)
         self._build()
         self.worker.message.connect(self._message)
@@ -174,9 +179,17 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.canvas = MapCanvas(); map_layout.addWidget(self.canvas, 1)
         self.wall_distance = QLabel("船体中心距左墙：无有效观测")
         self.wall_distance.setToolTip("base_link 原点到雷达拟合左墙线的垂直距离；不是滚刷间隙或任意最近障碍物距离")
-        map_layout.addWidget(self.wall_distance)
         self.track_status = QLabel("轨迹：等待任务数据")
-        self.track_status.setWordWrap(True); map_layout.addWidget(self.track_status)
+        self.track_status.setWordWrap(True)
+        footer = QHBoxLayout()
+        self.usb_camera = CameraPanel("Nano USB 摄像头", usb_camera_url(self.worker.url), video_only=True)
+        footer.addWidget(self.usb_camera, 0, Qt.AlignLeft | Qt.AlignTop)
+        map_details = QVBoxLayout()
+        map_details.addWidget(self.wall_distance)
+        map_details.addWidget(self.track_status)
+        map_details.addStretch()
+        footer.addLayout(map_details, 1)
+        map_layout.addLayout(footer)
         body.addWidget(map_card, 3)
         self.canvas.initial_pose_selected.connect(self._pose_selected)
         self.canvas.map_changed.connect(self._map_changed)
@@ -199,7 +212,8 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             self.under_panel = UnderwaterPanel(self.under_url, mock=self.under_mock,
                                               log=self._log, parent=self)
             body.addWidget(self.under_panel, 1)
-        camera = QFrame(); camera.setObjectName("card"); camera_layout = QVBoxLayout(camera); camera_layout.addWidget(QLabel("前向摄像头")); camera_label = QLabel("摄像头画面预留\n接入 WebRTC 后显示"); camera_label.setObjectName("cameraPlaceholder"); camera_label.setAlignment(Qt.AlignCenter); camera_label.setMinimumHeight(125); camera_layout.addWidget(camera_label); side_layout.addWidget(camera)
+        self.camera = CameraPanel()
+        side_layout.addWidget(self.camera)
         self.status_bar = QLabel("等待网关状态"); self.status_bar.setObjectName("muted"); layout.addWidget(self.status_bar)
 
     def _build_manual(self, parent):
@@ -1213,8 +1227,22 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self._refresh_controls()
 
     def closeEvent(self, event):
-        QApplication.instance().removeEventFilter(self)
-        self._stop("window_closed")
-        if self.under_panel is not None:
-            self.under_panel.shutdown()
-        self.worker.close(); self.worker.wait(1000); event.accept()
+        if not self._closing:
+            self._closing = True
+            QApplication.instance().removeEventFilter(self)
+            self.send_timer.stop()
+            self.state_timer.stop()
+            self._stop("window_closed")
+            if self.under_panel is not None:
+                self.under_panel.shutdown()
+            self.worker.close()
+            self.worker.wait(1000)
+            for camera in (self.camera, self.usb_camera):
+                if camera.stream is not None:
+                    self.setEnabled(False)
+                    camera.stopped.connect(self.close)
+                    camera.stop()
+        if self.camera.stream is not None or self.usb_camera.stream is not None:
+            event.ignore()
+        else:
+            event.accept()
