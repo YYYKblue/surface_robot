@@ -10,7 +10,7 @@ except ImportError:
     from PyQt5.QtGui import QColor, QImage
 
 
-MAP_COLORS = [QColor(color).rgb() for color in ("#182737", "#293d4f", "#788ea0")]
+MAP_COLORS = [QColor(color).rgb() for color in ("#182737", "#293d4f", "#788ea0", "#175b67")]
 
 
 def prepare_map(packet, key="map"):
@@ -19,6 +19,7 @@ def prepare_map(packet, key="map"):
         return packet
     width, height = int(mapping.get("width", 0)), int(mapping.get("height", 0))
     size = width * height
+    water = mapping.get("water_mode") == "outdoor"
     if width <= 0 or height <= 0 or size > 64 * 1024 * 1024:
         raise ValueError("地图尺寸无效或过大")
     if mapping.get("encoding") == "indexed8_zlib":
@@ -27,13 +28,14 @@ def prepare_map(packet, key="map"):
         pixels = decoder.decompress(compressed, size + 1)
         if len(pixels) != size or not decoder.eof or decoder.unused_data:
             raise ValueError("地图压缩数据与尺寸不一致")
-        if pixels.translate(bytes(0 if i < 3 else 1 for i in range(256))).count(1):
+        colors = 4 if water else 3
+        if pixels.translate(bytes(0 if i < colors else 1 for i in range(256))).count(1):
             raise ValueError("地图包含无效颜色索引")
     elif "data" in mapping:
         data = mapping["data"]
         if len(data) != size:
             raise ValueError("地图数据与尺寸不一致")
-        pixels = bytes(2 if v > 50 else 1 if v >= 0 else 0 for v in data)
+        pixels = bytes(3 if water and v == 10 else 2 if v > 50 else 1 if v >= 0 else 0 for v in data)
     else:
         raise ValueError("不支持的地图编码")
     image = QImage(pixels, width, height, width, QImage.Format_Indexed8).copy()

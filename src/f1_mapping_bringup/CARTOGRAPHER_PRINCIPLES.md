@@ -113,6 +113,7 @@ TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
 
 对于通常使用的概率栅格，回波终点提高所在格子的占据概率，
 射线经过且未击中的区域降低占据概率，未观测区域保留未知。
+室外模式另用 `/pavo2_scan/water` 和地理配准后的船位更新独立水域层。无回波推定空闲仅用于显示和巡游，不回写 Cartographer 子图，也不提供匹配分数。详见[水域观测和文件格式](../../docs/WATER_MAPPING_AND_PATROL.md)。
 具体取决于安装版配置采用的栅格与插入器类型；本包没有覆盖这两项默认值。
 概率更新实现见 [`ProbabilityGridRangeDataInserter2D`](https://github.com/cartographer-project/cartographer/blob/master/cartographer/mapping/2d/probability_grid_range_data_inserter_2d.cc)。
 

@@ -73,8 +73,35 @@ TEST_P(ScanConversion, RawNoEchoStaysInvalidAfterSdkFiltering)
   ASSERT_GT(publisher->get_subscription_count(), 0u);
   std::vector<pavo2::pavo_response_scan_t> points = {
     {0, 500, 20, true}, {8, 500, 30}, {16, 20, 0}, {24, 500, 4}, {32, 60000, 0}, {40, 500, 0, true}};
-  publish_scan(publisher, points, node->now(), .02, "pavo2s_frame", GetParam(), .1, 100.);
-  while (!received && std::chrono::steady_clock::now() < deadline) rclcpp::spin_some(node);
+  sensor_msgs::msg::LaserScan::SharedPtr water_scan;
+  auto water_pub = node->create_publisher<sensor_msgs::msg::LaserScan>(
+    "no_echo_scan/water", rclcpp::SensorDataQoS());
+  auto water_sub = node->create_subscription<sensor_msgs::msg::LaserScan>(
+    "no_echo_scan/water", rclcpp::SensorDataQoS(),
+    [&](sensor_msgs::msg::LaserScan::SharedPtr m) {water_scan = m;});
+  while (!water_pub->get_subscription_count() && std::chrono::steady_clock::now() < deadline) {
+    rclcpp::spin_some(node);
+  }
+  ASSERT_GT(water_pub->get_subscription_count(), 0u);
+  publish_scan(publisher, points, node->now(), .02, "pavo2s_frame", GetParam(), .1, 100., water_pub);
+  while ((!received || !water_scan) && std::chrono::steady_clock::now() < deadline)
+    rclcpp::spin_some(node);
+  ASSERT_NE(water_scan, nullptr);
+  ASSERT_NE(received, nullptr);
+  EXPECT_EQ(water_scan->header, received->header);
+  auto ranges = water_scan->ranges;
+  if (GetParam()) std::reverse(ranges.begin(), ranges.end());
+  ASSERT_EQ(ranges.size(), points.size());
+  EXPECT_EQ(ranges[0], std::numeric_limits<float>::infinity());
+  EXPECT_EQ(ranges[5], std::numeric_limits<float>::infinity());
+  EXPECT_EQ(ranges[1], 1.f);
+  EXPECT_TRUE(std::isnan(ranges[2]) && std::isnan(ranges[4]));
+  water_scan.reset();
+  points[3].angle += 1;  // A missing or malformed segment must not clear water.
+  publish_scan(publisher, points, node->now(), .02, "pavo2s_frame", GetParam(), .1, 100., water_pub);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  rclcpp::spin_some(node);
+  EXPECT_EQ(water_scan, nullptr);
   ASSERT_NE(received, nullptr);
   auto values = received->ranges;
   if (GetParam()) std::reverse(values.begin(), values.end());

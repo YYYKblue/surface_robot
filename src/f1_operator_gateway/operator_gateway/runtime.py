@@ -22,7 +22,8 @@ class RuntimeControl:
     def _init_runtime(self):
         defaults = dict(managed_runtime=False, workspace_root="", map_timezone="Asia/Shanghai",
                         scan_topic="/pavo2_scan", output_enabled=False, publish_lidar_tf=True, use_rtk=True,
-                        use_wt102_heading=False, wt102_port="/dev/ttyTHS1", mapping_resolution=.05, rectangle_config="", l_config="", patrol_config="", localization_config="")
+                        use_wt102_heading=False, start_wt102_driver=True, wt102_port="/dev/ttyTHS1",
+                        mapping_resolution=.05, rectangle_config="", l_config="", patrol_config="", localization_config="")
         for name, value in defaults.items():
             self.declare_parameter(name, value)
         self.runtime_enabled = bool(self.get_parameter("managed_runtime").value)
@@ -92,7 +93,11 @@ class RuntimeControl:
         stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
         if stamp >= self.runtime_epoch_ns:
             self.survey_status = (stamp, dict(source=msg.source, trajectory_id=msg.trajectory_id, registered=msg.registered,
-                                              position_fresh=msg.position_fresh, heading_valid=msg.heading_valid))
+                                              position_fresh=msg.position_fresh, heading_valid=msg.heading_valid,
+                                              gyro_calibrated=msg.gyro_calibrated,
+                                              water_updating=msg.water_updating,
+                                              water_capacity_exceeded=msg.water_capacity_exceeded,
+                                              water_observations=msg.water_observations))
 
     def _survey_view(self):
         status = getattr(self, "survey_status", None)
@@ -117,6 +122,10 @@ class RuntimeControl:
             self.catalog_future.cancel()
             self.catalog_future = None
         self.runtime.pop("available_tasks", None)
+        if self.runtime.get("mode") in ("idle", "error"):
+            self.runtime.pop("water_mode", None)
+            self.runtime.pop("no_echo_radius_m", None)
+            self.runtime.pop("water_resolution_m", None)
         self.task_unavailable_reasons = {}
         self.patrol_plan = {}
         self.tf_buffer.clear()
@@ -135,6 +144,8 @@ class RuntimeControl:
             conflicts.append("base_to_lidar_planar")
         if self.count_publishers("/map"):
             conflicts.append("/map 已有发布者")
+        if self.count_publishers("/f1/water_map"):
+            conflicts.append("/f1/water_map 已有发布者")
         return conflicts
 
     def _runtime_request(self, client, packet):
@@ -186,6 +197,10 @@ class RuntimeControl:
                     raise ValueError("放弃建图需要明确确认")
                 if action in ("save", "save_end"):
                     MapStore.name(packet.get("name", ""))
+                    if self.runtime.get("water_mode") == "outdoor" and not self._survey_view().get("water_observations"):
+                        raise ValueError("等待岸边配准及有效的水域扫描，请检查固定解、IMU 和雷达")
+                    if self.runtime.get("water_mode") == "indoor" and not (self.map_data or {}).get("has_measured_free"):
+                        raise ValueError("尚无确认的空闲栅格，请继续缓慢探索")
                     observation = self._runtime_scan_fresh() or self._survey_view().get("source") == "gnss_imu"
                     if not self.map_data or not self.pose or not observation:
                         raise ValueError("当前地图、位姿或雷达未就绪，暂不能保存新快照")
@@ -240,7 +255,8 @@ class RuntimeControl:
             self.runtime.update(phase="SAVING", message="准备保存快照")
             track = getattr(self, "survey_track", None)
             samples = list(track.samples) if track else []
-            self._runtime_work(lambda: self.map_store.reserve(packet.get("name", ""), samples), "reserved")
+            mode = self.runtime.get("water_mode", "legacy")
+            self._runtime_work(lambda: self.map_store.reserve(packet.get("name", ""), samples, mode), "reserved")
         elif action == "retry_export":
             def recovered():
                 candidates = [t for t in self.map_store.recovered() if t["name"] == packet["name"]]
@@ -270,7 +286,12 @@ class RuntimeControl:
             self.runtime_pending.update(stage="stopped", future=None)
 
     def _runtime_spawn(self):
+        packet = self.runtime_pending["packet"]
+        resolution = packet.get("water_resolution_m", self.get_parameter("mapping_resolution").value)
         self.runtime.update(mode="mapping", phase="STARTING", session_id=uuid.uuid4().hex,
+                            water_mode=packet.get("water_mode", "legacy"),
+                            no_echo_radius_m=packet.get("no_echo_radius_m"),
+                            water_resolution_m=resolution if packet.get("water_mode") == "outdoor" else None,
                             current_map="", message="启动建图", task_kinds=[])
         self._runtime_reset()
         self.runtime_accept_map = True
@@ -284,9 +305,17 @@ class RuntimeControl:
             value = self.get_parameter(key).value
             if value != "":
                 arguments.append(f"{key}:={str(value).lower() if isinstance(value, bool) else value}")
-        arguments.append("resolution:=" + str(self.get_parameter("mapping_resolution").value))
-        if self.get_parameter("use_wt102_heading").value:
+        resolution = self.runtime.get("water_resolution_m") or self.get_parameter("mapping_resolution").value
+        arguments.append("resolution:=" + str(resolution))
+        water_mode = self.runtime.get("water_mode", "legacy")
+        if mode == "mapping" and water_mode in ("indoor", "outdoor"):
+            arguments.append("water_mode:=" + water_mode)
+            if water_mode == "outdoor":
+                arguments.append("no_echo_radius_m:=" + str(self.runtime.get("no_echo_radius_m") or 3.))
+        if self.get_parameter("use_wt102_heading").value or water_mode in ("indoor", "outdoor"):
             arguments.extend(["use_wt102_heading:=true", "wt102_port:=" + self.get_parameter("wt102_port").value])
+            if not self.get_parameter("start_wt102_driver").value:
+                arguments.append("start_wt102_driver:=false")
         if name:
             arguments.append("map:=" + str(self.map_store.path(name)))
         filename = self.runtime["session_id"]
@@ -300,7 +329,7 @@ class RuntimeControl:
     def _check_feature_request(self, packet):
         kind = packet["task_type"]
         if (self.runtime["phase"] != "LOCALIZATION" or packet["session_id"] != self.runtime["session_id"]
-                or not self._localization_view()["ready"]):
+                or not self._task_localized(kind, self._localization_view())):
             raise ValueError("请先在当前地图完成定位")
         if kind not in self.runtime.get("available_tasks", []):
             raise ValueError(self.task_unavailable_reasons.get(kind, "正在检查地图支持的功能"))
@@ -325,7 +354,8 @@ class RuntimeControl:
         if "available_tasks" in self.runtime:
             return
         if self.catalog_future is None:
-            if self._localization_view()["ready"]:
+            loc = self._localization_view()
+            if loc["ready"] or loc["patrol_ready"]:
                 path = str(self.map_store.path(self.runtime["current_map"]))
                 configs = {k: self.get_parameter(v[0]).value for k, v in TASK_CONFIGS.items()}
                 self.catalog_future = self.runtime_pool.submit(task_catalog, path, configs)
@@ -341,7 +371,8 @@ class RuntimeControl:
         self.runtime_pending["transaction"] = transaction
         self.runtime.update(phase="SAVING", message="正在导出并校验栅格地图")
         def export():
-            export_map(transaction["stem"], self.get_parameter("mapping_resolution").value,
+            resolution = self.map_store.export_resolution(transaction, self.get_parameter("mapping_resolution").value)
+            export_map(transaction["stem"], resolution,
                        Path(transaction["directory"]) / "export.log")
             return self.map_store.publish(transaction)
         self._runtime_work(export, "exported")
@@ -553,6 +584,9 @@ class RuntimeControl:
         self._show_saved_raster(pending["saved_raster"])
 
     def _show_saved_raster(self, raster):
+        self.runtime.update(water_mode=raster.get("water_mode", "legacy"),
+                            water_resolution_m=raster.get("resolution") if raster.get("water_mode") == "outdoor" else None,
+                            no_echo_radius_m=raster.get("no_echo_radius_m"))
         self.map_revision += 1
         self.map_data = dict(raster, revision=self.map_revision, runtime_session_id=self.runtime["session_id"])
         self.hub.broadcast(dict(type="map", map=self.map_data, runtime_session_id=self.runtime["session_id"]))
@@ -563,6 +597,8 @@ class RuntimeControl:
         value = dict(self.runtime, busy=self._runtime_busy(), scan_fresh=self._runtime_scan_fresh(),
                      survey=self._survey_view(), map_available=self.map_data is not None, pose_fresh=self.pose is not None,
                      maps_directory=str(self.map_store.root))
+        if value.get("water_mode") == "indoor" and value["mode"] == "mapping":
+            value["has_measured_free"] = bool((self.map_data or {}).get("has_measured_free"))
         value["feature_errors"] = dict(self.task_unavailable_reasons)
         value["target_map"] = value["current_map"]
         if value["mode"] not in ("map", "localization") or value["phase"] in ("STOPPING", "ERROR"):

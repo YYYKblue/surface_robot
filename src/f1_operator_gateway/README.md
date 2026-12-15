@@ -5,7 +5,7 @@
 
 人工暂停续跑、取消及地图删除／卸载的接口和使用边界见[功能说明](../../docs/TASK_PAUSE_AND_MAP_MANAGEMENT.md)。
 
-更新：2026-11-16。Windows Qt App 的水面 Nano 侧 WebSocket 入口（默认 `:8765`），提供手动控制、双任务操作、初始位姿、状态转发，以及受管建图、地图保存与选择。模块职责与入口对比见[架构导读](../../docs/ARCHITECTURE.md)。
+2026-12-15 更新水域模式。Windows Qt App 的水面 Nano 侧 WebSocket 入口（默认 `:8765`）提供手动控制、任务操作、初始位姿、状态转发和受管地图操作。[水域建图与巡游](../../docs/WATER_MAPPING_AND_PATROL.md) · [架构导读](../../docs/ARCHITECTURE.md)
 
 **2026-11-16 部署状态：** 指定 Nano 已完成接口包、两种清洗控制器和网关的构建及 267 项隔离测试；重启后实时 hello 已确认 `cleaning_speed_v1`，见[部署验证](../../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md#2026-11-16-nano-部署验证)。当时无地图待机、F103 串口缺失且雷达无新鲜数据，未验证物理输出；该记录不代表之后硬件状态。Windows 使用更新后的源码命令行启动，本次没有生成 exe。
 
@@ -52,7 +52,7 @@ Nano 的 `deploy/f1-operator.service` 在启动前通过 `wait-operator-clock.py
 - 开始建图检查连续扫描的帧名、时间戳、角度元数据和有效回波。进入建图后使用现有手动操船；不以固定地图定位就绪作为建图条件。
 - 清洗运行/操作结果未确认时拒绝切换；在模式切换、保存操作前停止手动输出并等待租约交接。
 - 只停止本管理器启动的进程组。旧进程退出后等待 DDS 清除旧地图/节点，发现外部地图发布者或已知冲突节点则拒绝启动。
-- 切换时清除旧地图、TF 缓存、任务轨迹和定位状态，按新地图及会话时间过滤迟到状态。操作者在 App 或 RViz 提供本次定位的初始位姿。`operator_system.launch.py` 和 `operator_bringup.launch.py` 均默认启用融合，传 `use_rtk:=false` 可做纯雷达对照。Nano 由独立的 `f1-rtk.service` 开机采集。受管建图使用 WT102 时，在 `operator_system.launch.py` 传 `use_wt102_heading:=true`，可选 `wt102_port:=/dev/ttyTHS1`。建图和选图定位都会继承该参数。App 单独显示地理参考、传感器状态和位姿来源；湖心推算有效时可保存岸线地图。保存的同名 `.track.json` 记录船中心地图坐标、航向、时间戳、来源和分段编号，预览和实时航迹按段绘制。[WT102 建图与回放](../f1_mapping_bringup/README.md#wt102-航向辅助)
+- 切换时清除旧地图、TF 缓存、任务轨迹和定位状态，按新地图及会话时间过滤迟到状态。操作员手工发布初始位姿。室外自动启用固定解和 WT102，室内关闭 RTK 融合并启用 WT102。旧图及旧客户端继续使用 `use_rtk` 和 `use_wt102_heading`。独立采集串口时可设 `start_wt102_driver:=false`。重新加载时按保存的模式恢复。
 - 每个启用的功能有独立进程组。组内节点退出会关闭该功能，网关报告具体日志。卸载或换图会收回当前会话的所有子进程。
 - 目录扫描、预览、几何推导、进程等待和栅格导出在后台工作线程执行；Cartographer WriteState 使用 ROS 异步服务，不阻塞手动控制超时检查。
 
@@ -60,22 +60,23 @@ Nano 的 `deploy/f1-operator.service` 在启动前通过 `wait-operator-clock.py
 
 网关从 `/f1/rtk/status` 和 `/f1/rtk/corrections` 取最新观测，通过 WebSocket 的 `telemetry.rtk` 提供定位解和差分状态。串口断开、数据过期及差分鉴权失败都有独立显示。
 
-App 使用现有建图、保存和选图按钮。网关检查普通扫描 `/pavo2_scan`，开始建图和保存时需要新鲜有效回波。无回波束不更新栅格。[建图观测规则](../f1_mapping_bringup/README.md#无回波区域)
+室外从有真实回波的岸边开始，配准后使用 `/f1/water_map` 做显示。`survey` 上报 `registered`、`position_fresh`、`heading_valid`、`gyro_calibrated`、`water_updating`、`water_observations` 和 `water_capacity_exceeded`。湖心位姿新鲜且已有水域观测时可以保存。室内需要已确认的激光空闲栅格和有效扫描。巡游读 `patrol_ready`，清洗仍要求原 `ready`。[建图观测规则](../f1_mapping_bringup/README.md#无回波区域)
 
 名称只接受中文/字母/数字/下划线/短横线（最多 80 字符），拒绝路径和 Windows 保留名称。空名称使用 Nano 配置时区的时间戳；重名自动加序号。保存先写 `maps/.snapshot-<id>/`，调用 `/write_state`（包含未完成子图），再运行 `cartographer_pbstream_to_ros_map` 导出相同快照。
 
-三份文件校验后以不覆盖已有文件的方式发布到 `maps/`，YAML 写入同名 PGM 的相对路径。目录列表拒绝不完整三件套；发布并非三个文件的单一文件系统事务，突然掉电可能留下不可用条目，原快照仍可供检查。快照文件在导出失败时保留，App 显示“待导出”，可重试；重新启动网关仍可发现保留快照。写状态服务长时间无响应时显示“结果待确认”，保持操作锁定而不重复发起写入。
+主地图三件套、室外 `.water.yaml`、`.water.pgm`、`.water.meta.json` 和可选 `.track.json` 一起校验、发布和删除。主 YAML 最后发布，保存模式和指向同名 PGM 的相对路径。外层导出重试沿用快照栅格尺寸。发布不会覆盖已有文件，突然断电可能留下不可用条目。导出失败会保留快照，App 可在网关重启后重试“待导出”条目。写状态服务长时间无响应时显示“结果待确认”，保持操作锁定。
 
-“保存快照”不结束轨迹，也不承诺闭环已完成；“保存并结束”三件套成功后才退出。地图列表的完整性校验不等于 Cartographer 内容和现场地图质量验收；载入时读取原分辨率栅格，开始定位时由 Cartographer 读取冻结状态。定位就绪后才检查任务几何。
+“保存快照”保留当前轨迹，闭环可能尚未完成。“保存并结束”在整组文件发布成功后退出。列表完整性只反映文件检查。开始定位时校验冻结状态，定位就绪后检查任务几何。
 
 运行日志：`workspace_root/log/operator_runtime/<session_id>.log`；失败导出日志在对应 `.snapshot-<id>/export.log`。未保存地图不跨进程重启恢复。
 
 ### 建图与地图协议
 
-保持 `f1-operator-v1`，受管入口的 `hello.capabilities` 增加 `mapping` 、`map_catalog` 和 `on_demand_tasks`。
+协议沿用 `f1-operator-v1`。`hello.capabilities` 中的 `water_map_v1` 表示支持新模式。`mapping/start` 不传模式保持兼容。室内、室外可分别发送下面的请求。室外 `indexed8_zlib` 颜色索引 3 专门表示推定空闲，未压缩预览中使用数值 10。仅 `water_mode=outdoor` 时解释为推定空闲。
 
 ```json
-{"op":"mapping","action":"start","request_id":"r1"}
+{"op":"mapping","action":"start","water_mode":"indoor","request_id":"in1"}
+{"op":"mapping","action":"start","water_mode":"outdoor","no_echo_radius_m":3.0,"water_resolution_m":0.20,"request_id":"out1"}
 {"op":"mapping","action":"save_end","name":"一号池","request_id":"r2"}
 {"op":"mapping","action":"list","request_id":"r3"}
 {"op":"mapping","action":"preview","name":"一号池","request_id":"r4"}

@@ -1,6 +1,8 @@
 # 纯雷达 Cartographer 2D
 
 纯雷达对照模式使用 `lidar_mapping.launch.py use_rtk:=false`，默认融合模式见[建图说明](README.md)。仅订阅 `/pavo2_scan`，无需启动 IMU 发布节点。
+
+室内雷达与陀螺、室外固定解与无回波推定的启动和保存流程见[水域建图与巡游](../../docs/WATER_MAPPING_AND_PATROL.md)。
 原雷达与 IMU 联合入口及配置已删除。建图原理见 [代码与原理说明](CARTOGRAPHER_PRINCIPLES.md)。
 
 ## 当前坐标和输入

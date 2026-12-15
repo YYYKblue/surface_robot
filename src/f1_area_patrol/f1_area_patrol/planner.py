@@ -9,8 +9,9 @@ import cv2
 import numpy as np
 
 from ament_index_python.packages import get_package_prefix
-from f1_localization.map_io import MapProfileError, load_occupancy
-from .sweep import SweepGrid, across_heading, label_water, order_route, rotation, scan_zones, water_mask
+from f1_localization.map_io import MapProfileError, load_occupancy, resolve_patrol_map
+from .sweep import directions, envelope, label_water, order_route, scan_zones, water_mask
+from .water_path import WaterPath
 
 
 def read_survey(path):
@@ -46,7 +47,8 @@ def read_survey(path):
 
 
 class WaterGrid:
-    def __init__(self, occupancy, polygon=(), survey=None):
+    def __init__(self, occupancy, polygon=(), survey=None, *, outdoor=False):
+        self.outdoor = outdoor
         self.map = occupancy
         self.res = occupancy.resolution_m
         self.origin = np.array([occupancy.origin_x_m, occupancy.origin_y_m])
@@ -61,36 +63,46 @@ class WaterGrid:
             if len(polygon) < 6 or len(polygon) % 2 or not np.isfinite(polygon).all():
                 raise MapProfileError("work_polygon_xy requires at least three finite map-frame vertices")
             boundary = self.pixels(np.asarray(polygon).reshape(-1, 2))
+        track = None
         if survey is not None:
             track = self.pixels(survey)
             track = track[((track >= 0) & (track < cells.shape[::-1])).all(axis=1)]
             if not len(track):
                 raise MapProfileError("建图轨迹与所选栅格地图没有交集")
+        if track is not None and not outdoor:
             water, self.source = water_mask(cells, track, boundary)
         else:
-            # Standalone YAML/PGM maps have no survey. Use the declared polygon or
-            # known free raster and a map-fixed reference, including for CLI preview.
+            # A dedicated water map already defines its measured and inferred
+            # extent. A survey hull would discard valid water beyond the track.
             water = cells == 0
+            self.source = "water_map" if outdoor else "free_grid"
             if boundary is not None:
                 extent = np.zeros_like(cells, dtype=np.uint8)
                 cv2.fillPoly(extent, [boundary], 1)
                 water &= extent.astype(bool)
-            components, count = label_water(water)
-            if not count:
-                raise MapProfileError("所选水域没有已知空闲栅格")
-            sizes = np.bincount(components.ravel())
-            rows, cols = np.nonzero(components == 1 + sizes[1:].argmax())
-            coords = np.column_stack((cols, rows))
-            ref = coords[np.argmin(np.sum(((coords + .5)*self.res + self.origin)**2, axis=1))]
-            # These points supply orientation and component votes for raster-only maps.
-            track = np.vstack((ref, coords))
-            self.source = "boundary" if boundary is not None else "free_grid"
+                self.source = "boundary"
         self.water = np.asarray(water, dtype=bool)
         self.track = track
+        # Select once, before projecting any candidate direction. Survey votes
+        # take precedence, with area breaking ties or supplying the fallback.
+        labels, count = label_water(self.water)
+        if not count:
+            raise MapProfileError("所选水域没有已知空闲栅格")
+        region = self.water
+        if count > 1:
+            votes = (np.bincount(labels[track[:, 1], track[:, 0]], minlength=count+1)
+                     if track is not None else np.zeros(count+1, dtype=int))
+            sizes = np.bincount(labels.ravel())
+            selected = max(range(1, count+1), key=lambda i: (votes[i], sizes[i]))
+            region = labels == selected
+        self.paths = WaterPath(region, self.origin, self.res)
+        self.reference = self.paths.world(track[0] + .5) if track is not None else (0., 0.)
 
     @classmethod
     def load(cls, path, polygon=()):
-        return cls(load_occupancy(path), polygon, read_survey(path))
+        selected = resolve_patrol_map(path)
+        return cls(load_occupancy(selected), polygon, read_survey(path),
+                   outdoor=selected.name.endswith(".water.yaml"))
 
     def pixels(self, points):
         return np.floor((points - self.origin) / self.res + 1e-9).astype(np.int32)
@@ -131,56 +143,66 @@ def mark_band(mask, grid, start, end, width, region=None):
     return int(np.count_nonzero(mask[view])-before)
 
 
+def _coverage(grid, region, spacing, zones):
+    band = np.zeros_like(region)
+    for zone in zones:
+        for a, b in zone:
+            # Bound the temporary distance arrays for a long diagonal by
+            # splitting it into collinear pieces. Their capsule union is exact.
+            dx, dy = b[0]-a[0], b[1]-a[1]
+            parts = max(1, math.ceil(min(abs(dx), abs(dy))/max(spacing, 64*grid.res)))
+            start = a
+            for i in range(1, parts+1):
+                end = a[0] + dx*i/parts, a[1] + dy*i/parts
+                mark_band(band, grid, start, end, spacing, region)
+                start = end
+    return band
+
+
 def plan(grid, spacing, heading_deg=None):
     if not math.isfinite(spacing) or spacing < grid.res:
         raise MapProfileError("航线间距必须至少为一个地图栅格")
-    y, x = np.nonzero(grid.water)
-    if not len(x):
-        raise MapProfileError("所选水域没有已知空闲栅格")
-    stride = max(1, math.ceil(spacing / grid.res))
-    pitch = spacing / stride
-    yaw = (across_heading(grid.cells, grid.track[0], grid.res, grid.track)
-           if heading_deg is None else math.radians(heading_deg))
-    if not math.isfinite(yaw):
+    if heading_deg is not None and not math.isfinite(heading_deg):
         raise MapProfileError("无效的作业航向")
-    basis = rotation(yaw)
-    corners = np.array([(x.min(), y.min()), (x.max()+1, y.min()),
-                        (x.min(), y.max()+1), (x.max()+1, y.max()+1)])
-    limits = (corners * grid.res + grid.origin) @ basis.T
-    origin = limits.min(axis=0)
-    cols, rows = np.ceil(np.ptp(limits, axis=0)/pitch).astype(int) + 1
-    yy, xx = np.indices((rows, cols))
-    world = (np.stack((xx, yy), axis=-1)*pitch + origin) @ basis
-    ij = grid.pixels(world)
-    valid = ((ij >= 0) & (ij < grid.cells.shape[::-1])).all(axis=-1)
-    valid[valid] = grid.water[ij[..., 1][valid], ij[..., 0][valid]]
-    labels, count = label_water(valid)
-    if not count:
+    region = np.flipud(grid.paths.mask)
+    hull = envelope(grid.paths.mask)
+    candidates = []
+    for yaw in directions(grid, hull, heading_deg):
+        zones = scan_zones(grid.paths, hull, spacing, yaw)
+        if not zones:
+            continue
+        lines = [line for zone in zones for line in zone]
+        covered = np.count_nonzero(_coverage(grid, region, spacing, zones))
+        length = math.fsum(math.dist(a, b) for a, b in lines)
+        candidates.append((covered, len(lines), length/len(lines), zones))
+    if not candidates:
         raise MapProfileError("所选水域没有可航的作业线栅格")
-    survey_xy = (grid.track + .5) * grid.res + grid.origin
-    survey = (survey_xy @ basis.T - origin) / pitch
-    samples = np.rint(survey).astype(int)
-    samples = samples[((samples >= 0) & (samples < [cols, rows])).all(axis=1)]
-    visits = np.bincount(labels[samples[:, 1], samples[:, 0]], minlength=count+1)
-    sizes = np.bincount(labels.ravel(), minlength=count+1)
-    selected = max(range(1, count+1), key=lambda i: (visits[i], sizes[i]))
-    mask = labels == selected
-    yy, xx = np.nonzero(mask)
-    nearest = np.argmin((xx - survey[0, 0])**2 + (yy - survey[0, 1])**2)
-    sweep = SweepGrid(mask, origin, basis, pitch)
-    legs = order_route(sweep, scan_zones(sweep, stride), (int(xx[nearest]), int(yy[nearest])))
 
-    # Recover the selected water component on the original map for the ROS region
-    # and measured coverage. Rotated samples can represent the same map cell.
-    water_labels, _ = label_water(grid.water)
-    votes = water_labels[ij[..., 1][mask], ij[..., 0][mask]]
-    component = np.bincount(votes).argmax()
-    region = np.flipud(water_labels == component)
-    band = np.zeros_like(region)
-    for leg in legs:
-        if leg.kind == "lane":
-            mark_band(band, grid, leg.start, leg.end, spacing, region)
+    # Use the union on the same original region for every candidate. A short
+    # plan that omits part of the lake cannot win on turn count. Allow only
+    # 1% of the best area for rasterisation differences between directions.
+    best_area = max(c[0] for c in candidates)
+    eligible = [c for c in candidates if c[0] >= .99*best_area]
+    # Compare mean usable pass length before turns. Do not prefer a few
+    # millimetres of extra length over a simpler connection on a coarse grid.
+    longest_mean = max(c[2] for c in eligible)
+    eligible = [c for c in eligible if c[2] >= longest_mean-grid.res]
+    fewest = min(c[1] for c in eligible)
+    best = None
+    for covered, count, mean_length, zones in eligible:
+        if count != fewest:
+            continue
+        legs = order_route(grid.paths, zones, grid.reference)
+        transfers = [math.dist(leg.start, leg.end) for leg in legs if leg.kind == "transfer"]
+        score = len(transfers), math.fsum(transfers), -mean_length, -covered
+        if best is None or score < best[0]:
+            best = score, legs, zones
+    _, legs, zones = best
+    if not all(grid.paths.visible(leg.start, leg.end) for leg in legs):
+        raise MapProfileError("规划航段经过未知、占用或不连通水域")
+    band = _coverage(grid, region, spacing, zones)
     area = grid.res**2
-    disconnected = (grid.water.sum() - region.sum()) * area
-    skipped = (grid.map.free.sum() - grid.water.sum()) * area
+    water_cells = np.count_nonzero(grid.water)
+    disconnected = (water_cells - np.count_nonzero(region)) * area
+    skipped = (np.count_nonzero(grid.map.free) - water_cells) * area
     return Plan(legs, region, band, float(disconnected), float(skipped), spacing)

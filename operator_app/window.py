@@ -546,12 +546,16 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         self.brush_button.setEnabled(not locked)
         self.thrust_button.setEnabled(not locked and packet.get("state", {}).get("allow_fifth_thruster") is True)
         staged = "on_demand_tasks" in self.capabilities
-        loc_ready = packet.get("localization", {}).get("ready") is True
+        loc = packet.get("localization", {})
+        cleaning_ready = loc.get("ready") is True
+        patrol_ready = loc.get("patrol_ready", cleaning_ready) is True
+        patrol = kind == "area_patrol"
+        loc_ready = patrol_ready if patrol else cleaning_ready
         available = runtime.get("available_tasks", [])
         choose = fresh and operator and not busy and not local_pending and not selecting
         self.locate_button.setVisible(staged and runtime.get("mode") == "map")
         self.locate_button.setEnabled(choose and runtime.get("phase") == "MAP_LOADED")
-        self.task_combo.setEnabled(choose and (not staged or loc_ready and bool(available)))
+        self.task_combo.setEnabled(choose and (not staged or (cleaning_ready or patrol_ready) and bool(available)))
         enabled_feature = kind in runtime.get("task_kinds", [])
         self.enable_task_button.setVisible(staged and not enabled_feature)
         self.enable_task_button.setEnabled(bool(staged and choose and loc_ready and kind in available and not enabled_feature))
@@ -595,7 +599,6 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         elif self._cleaning_speed_editing:
             boost_text = f"准备设置 {self.cleaning_speed_value.value()} / 100；结束编辑后提交"
         self.forward_boost_status.setText(boost_text)
-        patrol = kind == "area_patrol"
         for widget in (self.speed_label, self.cleaning_speed_slider, self.cleaning_speed_value,
                        self.cleaning_speed_confirmed, self.forward_boost_status):
             widget.setVisible(not patrol)
@@ -635,7 +638,6 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             else "关闭输出并保留当前任务，等待继续或取消")
         cancellable = bool(active or pending_start or paused)
         self.task_buttons["cancel"].setEnabled(fresh and operator and cancellable and not stopping)
-        loc = packet.get("localization", {})
         map_id = loc.get("map_id", "")
         self.map_status.setText("地图：" + (runtime.get("current_map") or map_id.rsplit("/", 1)[-1] or "未确认"))
         self.map_status.setToolTip(map_id)
@@ -666,17 +668,22 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
             text = "定位：状态未收到或已过期"
         elif not loc.get("initial_pose_received"):
             text = "定位：请设置初始位姿"
-        elif loc.get("ready"):
+        elif patrol_ready and not cleaning_ready:
+            text = "定位：可巡游，沿墙清洗等待可靠雷达匹配"
+        elif loc_ready:
             text = "定位：已稳定，可以检查启动条件"
-        elif loc.get("state") == "PAUSED":
+        elif (loc.get("patrol_state", loc.get("state")) if patrol else loc.get("state")) == "PAUSED":
             text = "定位：异常，请重新设置初始位姿"
         else:
             elapsed, required = loc.get("stable_elapsed_sec") or 0., loc.get("stable_sec", 1.)
             text = f"定位：等待稳定（{min(elapsed, required):.1f} / {required:.1f} 秒）"
         text += "\n雷达：" + ("正常" if loc.get("scan_fresh") else "未就绪")
         text += "　位姿：" + ("正常" if loc.get("pose_fresh") else "未就绪")
+        if loc.get("outdoor"):
+            source = {"lidar": "岸线匹配", "gnss_imu": "固定解＋IMU", "new_shore": "接入岸线"}
+            text += " · " + source.get(loc.get("pose_source"), "等待定位")
         self.localization_status.setText(text)
-        self.localization_status.setToolTip(str(loc.get("reason", "")))
+        self.localization_status.setToolTip(str(loc.get("patrol_reason" if patrol else "reason", "")))
         blockers = task.get("resume_blockers" if paused else "start_blockers", [])
         condition = blocker_text(blockers) or ("可以继续原任务" if paused else "启动条件已满足")
         if not fresh:
@@ -691,6 +698,8 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         elif staged and not task_fresh:
             if not runtime.get("current_map"):
                 condition = "请先在「建图与选图」中加载地图"
+            elif patrol_ready and not loc_ready and "area_patrol" in available:
+                condition = "当前可选择区域巡游，沿墙清洗需要可靠雷达匹配"
             elif not loc_ready:
                 condition = ("点击「开始定位」，再设置初始位姿" if runtime.get("phase") == "MAP_LOADED"
                              else "请设置初始位姿，等待定位稳定后选择功能")

@@ -1,19 +1,20 @@
 """Map-frame drawing and initial-pose picking, with one invertible transform."""
 import math
+import zlib
 
 try:
     from PySide6.QtCore import QPointF, Qt, Signal, QTimer
-    from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
+    from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
     from PySide6.QtWidgets import QWidget
 except ImportError:
     from PyQt5.QtCore import QPointF, Qt, QTimer, pyqtSignal as Signal
-    from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
+    from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
     from PyQt5.QtWidgets import QWidget
 
 try:
-    from .map_decoder import MAP_COLORS
+    from .map_decoder import prepare_map
 except ImportError:
-    from map_decoder import MAP_COLORS
+    from map_decoder import prepare_map
 
 
 TRACK_COLOR = "#63d8aa"
@@ -50,7 +51,8 @@ class MapCanvas(QWidget):
         mapping = packet.get("map")
         if mapping is None and packet.get("type") == "map" and "width" in packet:
             mapping = {key: packet[key] for key in
-                       ("resolution", "width", "height", "origin", "data", "revision", "frame_id")
+                       ("resolution", "width", "height", "origin", "data", "revision", "frame_id",
+                        "water_mode", "encoding", "data_zlib_base64")
                        if key in packet}
         if mapping is not None:
             revision = mapping.get("revision")
@@ -130,17 +132,12 @@ class MapCanvas(QWidget):
 
     @staticmethod
     def _make_map_image(mapping):
-        width, height = int(mapping.get("width", 0)), int(mapping.get("height", 0))
-        if width <= 0 or height <= 0:
+        # The network path normally supplies a prepared image. Also support
+        # direct display of a saved indexed raster or an uncompressed preview.
+        try:
+            return prepare_map({"map": mapping})["_map_image"]
+        except (KeyError, TypeError, ValueError, OverflowError, zlib.error):
             return None
-        data = mapping.get("data", [])
-        # One byte per cell; avoid millions of Qt calls on the UI thread during SLAM.
-        if len(data) != width * height:
-            return None
-        pixels = bytes(2 if value > 50 else 1 if value >= 0 else 0 for value in data)
-        image = QImage(pixels, width, height, width, QImage.Format_Indexed8).copy()
-        image.setColorTable(MAP_COLORS)
-        return image.mirrored(False, True)
 
     def _geometry(self):
         mapping = self.telemetry.get("map") or {}

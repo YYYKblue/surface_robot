@@ -48,20 +48,22 @@ def task_catalog(path, configs):
     from f1_pool_cleaning.map_profile import rectangle_profile
 
     occupancy = load_occupancy(path, allow_empty_water=True)
-    if not occupancy.region.any():
-        return dict.fromkeys(TASK_CONFIGS, "地图尚无达到自由阈值的水域")
     errors = {}
     for kind in TASK_CONFIGS:
         try:
             filename = config_path(kind, configs[kind])
+            if kind != "area_patrol" and not occupancy.region.any():
+                raise ValueError("地图尚无达到自由阈值的水域")
             if kind == "rectangle":
                 rectangle_profile(occupancy)
             elif kind == "l":
                 check_open_route(occupancy, controller_parameters(filename, "l_controller"))
             else:
-                from f1_area_patrol.planner import WaterGrid, read_survey
+                from f1_area_patrol.planner import WaterGrid
+                from f1_area_patrol.mission import Settings
                 params = controller_parameters(filename, "area_patrol")
-                grid = WaterGrid(occupancy, params.get("work_polygon_xy", ()), read_survey(path))
+                grid = WaterGrid.load(path, params.get("work_polygon_xy", ()))
+                Settings.preset(grid.outdoor, params)
                 if not grid.water.any():
                     raise ValueError("建图轨迹或作业区内没有可巡游的水域")
         except Exception as exc:

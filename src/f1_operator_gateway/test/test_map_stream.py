@@ -47,6 +47,20 @@ def test_localization_freezes_first_map_until_session_reset():
         stream.close()
 
 
+def test_inferred_palette_only_for_the_water_layer():
+    stream = LatestMapEncoder(.01)
+    try:
+        message = grid([-1, 10, 0, 100])
+        for water in (False, True):
+            assert stream.offer(message, water=water)
+            result = take(stream)
+            assert (result.get("water_mode") == "outdoor") == water
+            pixels = zlib.decompress(base64.b64decode(result["data_zlib_base64"]))
+            assert pixels == bytes([0, 3 if water else 1, 1, 2])
+    finally:
+        stream.close()
+
+
 def test_mapping_rate_limit_keeps_only_latest_pending_grid():
     encoded = []
     def encode(message):

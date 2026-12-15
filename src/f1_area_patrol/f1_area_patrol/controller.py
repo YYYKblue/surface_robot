@@ -29,8 +29,9 @@ from f1_pool_cleaning.lease import Lease
 from f1_pool_cleaning.ros_support import stamp, stamp_ns
 from f1_pool_cleaning.runner import run
 
-from .mission import Mission, Output, Settings
+from .mission import Mission, Output, OUTDOOR_DEFAULTS, Settings
 from .planner import WaterGrid, plan
+from .water_path import WaterConnectionError
 
 TERMINAL = {"IDLE", "COMPLETE", "CANCELLED", "STOPPED"}
 PREFIX = "/area_patrol/"
@@ -41,13 +42,15 @@ class PatrolNode(Node):
         super().__init__("area_patrol", **kwargs)
         def param(key, default):
             return self.declare_parameter(key, default, ParameterDescriptor(read_only=True)).value
-        self.cfg = Settings(**{f.name:param(f.name, f.default) for f in fields(Settings)}).validate()
         path = param("map", "")
         self.map_id = str(Path(path).expanduser().resolve().with_suffix(""))
         self.live = param("output_enabled", False)
         polygon = self.declare_parameter("work_polygon_xy", [],
             ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY, dynamic_typing=True, read_only=True)).value
         self.grid = WaterGrid.load(path, polygon)
+        params = {f.name: param(f.name, f.default) for f in fields(Settings)}
+        params.update({"outdoor_"+k: param("outdoor_"+k, v) for k, v in OUTDOOR_DEFAULTS.items()})
+        self.cfg = Settings.preset(self.grid.outdoor, params)
         heading = param("heading_deg", -1000.)
         self.heading = None if heading == -1000. else heading
         self.spacing = self.cfg.lane_spacing_m
@@ -106,12 +109,17 @@ class PatrolNode(Node):
     def _loc_error(self):
         now = self.get_clock().now().nanoseconds
         ns = self.loc.get("stamp_ns")
-        if (self.loc.get("map_id") != self.map_id or self.loc.get("ready") is not True
-                or self.loc.get("state") != "LOCALIZATION_READY" or type(ns) is not int
+        if (self.loc.get("map_id") != self.map_id or type(ns) is not int
                 or not 0 <= now-ns < 500_000_000 or time.monotonic()-self.loc_received >= .5):
             return "等待当前地图定位就绪"
         if self.phase not in TERMINAL and self.identity != self._epoch():
             return "定位轨迹发生变化"
+        if "patrol_ready" in self.loc:
+            if self.loc["patrol_ready"] is not True:
+                reason = self.loc.get("patrol_reason")
+                return reason if isinstance(reason, str) and reason else "等待当前地图巡游定位就绪"
+        elif self.loc.get("ready") is not True or self.loc.get("state") != "LOCALIZATION_READY":
+            return "等待当前地图定位就绪"
         return ""
 
     def _pose_error(self):
@@ -187,6 +195,8 @@ class PatrolNode(Node):
             errors.append(("localization", loc))
         if stream:
             errors.append(("feedback", stream))
+        elif not self.grid.paths.contains(self.pose[:2]):
+            errors.append(("water", "当前船位不在本次巡游连通水域内"))
         if self.route is None and self.future is None:
             errors.append(("route", self.plan_error))
         if self.lease:
@@ -248,13 +258,16 @@ class PatrolNode(Node):
         error = self._loc_error() or self._pose_error()
         if error:
             return False, error
-        if resuming:
-            self.mission.resume()
-            self.reason = "继续未完成的巡游航段"
-        else:
-            self.mission = Mission(self.grid, self.route, self.cfg, self.pose[:2])
-            direction = "反向" if self.mission.reverse else "正向"
-            self.reason = f"从规划点 {self.mission.waypoint + 1} {direction}巡游，共 {len(self.mission.legs)} 段"
+        try:
+            if resuming:
+                self.mission.resume(self.pose[:2])
+                self.reason = "继续未完成的巡游航段"
+            else:
+                self.mission = Mission(self.grid, self.route, self.cfg, self.pose[:2])
+                direction = "反向" if self.mission.reverse else "正向"
+                self.reason = f"从规划点 {self.mission.waypoint + 1} {direction}巡游，共 {len(self.mission.legs)} 段"
+        except WaterConnectionError as exc:
+            return False, str(exc)
         self.phase, self.pause_kind = "PATROLLING", ""
         self.resume_sequence += int(resuming)
         return True, self.reason
@@ -319,6 +332,9 @@ class PatrolNode(Node):
         if self.phase == "PATROLLING":
             try:
                 output = self.mission.update(self.pose)
+            except WaterConnectionError as exc:
+                self._halt(str(exc))
+                return
             except ValueError as exc:
                 self._stop("CANCELLED", str(exc))
                 return

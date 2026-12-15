@@ -73,6 +73,21 @@ def decode(raw):
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 80:
             raise ValueError("mapping requires request_id")
         result = dict(op=op, action=action, request_id=request_id)
+        if action == "start" and {"water_mode", "no_echo_radius_m", "water_resolution_m"}.intersection(packet):
+            mode = packet.get("water_mode")
+            if mode not in ("indoor", "outdoor"):
+                raise ValueError("choose indoor or outdoor water mode")
+            result["water_mode"] = mode
+            if mode == "outdoor":
+                result["no_echo_radius_m"] = float(_number(
+                    packet.get("no_echo_radius_m", 3.), "no_echo_radius_m", .1, 30.))
+                if "water_resolution_m" in packet:
+                    result["water_resolution_m"] = float(_number(
+                        packet["water_resolution_m"], "water_resolution_m", .01, .5))
+                    if result["no_echo_radius_m"] < result["water_resolution_m"]:
+                        raise ValueError("推定半径至少需要一个栅格")
+            elif "no_echo_radius_m" in packet or "water_resolution_m" in packet:
+                raise ValueError("indoor mapping does not infer free water")
         if action in ("locate", "enable_task"):
             session = packet.get("session_id")
             if not isinstance(session, str) or not 1 <= len(session) <= 80:

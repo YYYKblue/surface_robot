@@ -847,6 +847,67 @@ def test_map_delete_confirmation_and_unload_controls(app, monkeypatch):
         window.close()
 
 
+def test_outdoor_mapping_and_patrol_only_after_lake_seed(app):
+    window = OperatorWindow('unused', mock=True)
+    window.show()
+    try:
+        wait_until(lambda: window.mapping_buttons["start"].isEnabled())
+        assert window.water_mode.currentData() == "indoor"
+        window.water_mode.setCurrentIndex(window.water_mode.findData("outdoor"))
+        assert window.no_echo_radius.value() == 3.
+        assert window.water_resolution.currentData() == .20
+        window.water_resolution.setCurrentIndex(window.water_resolution.findData(.25))
+        window.no_echo_radius.setValue(.1)
+        assert window.no_echo_radius.value() == .25
+        window.water_resolution.setCurrentIndex(window.water_resolution.findData(.20))
+        window.no_echo_radius.setValue(4.5)
+        window._mapping_action("start")
+        wait_until(lambda: window.mapping_buttons["save_end"].isEnabled())
+        assert not window.water_mode.isEnabled() and not window.no_echo_radius.isEnabled()
+        assert "无回波" in window.mapping_status.text()
+        assert "已校准" in window.mapping_status.text()
+        assert "连续航向有效" in window.mapping_status.text()
+        survey = window.telemetry["runtime"]["survey"]
+        survey.update(registered=False, position_fresh=False)
+        window._refresh_controls()
+        assert "等待岸边移动配准" in window.mapping_status.text()
+        assert "等待固定解" not in window.mapping_status.text()
+        survey.update(registered=True, position_fresh=True)
+        window.telemetry["runtime"]["survey"]["water_capacity_exceeded"] = True
+        window._refresh_controls()
+        assert "已超出地图容量" in window.mapping_status.text()
+        window.map_name.setText("湖心")
+        window._mapping_action("save_end")
+        wait_until(lambda: (window.saved_maps.currentData() or {}).get("name") == "湖心")
+        assert "4.5" in window.selected_map_info.text()
+        assert "0.20" in window.selected_map_info.text()
+        assert "湖心.water.pgm" in window.mapping_result.text()
+        assert "maps/湖心.water.meta.json" in window.mapping_result.toolTip()
+        assert window.mapping_result.text().count("\n") == 2
+        window._mapping_action("load")
+        wait_until(lambda: window.locate_button.isEnabled() and window.canvas.map_image is not None)
+        assert window.canvas.map_image.pixelIndex(80, 50) == 3
+        assert window.canvas.map_image.pixelIndex(0, 0) == 1
+        window.locate_button.click()
+        wait_until(window.pose_button.isEnabled)
+        window.pose_button.setChecked(True)
+        window._pose_selected(dict(x=16., y=10., yaw=0., map_revision=window.canvas.map_revision))
+        window._publish_pose()
+        wait_until(window.task_combo.isEnabled, 4.)
+        assert not window.telemetry["localization"]["ready"]
+        assert window.telemetry["localization"]["patrol_ready"]
+        assert "可巡游" in window.localization_status.text()
+        window.task_combo.setCurrentIndex(window.task_combo.findData("rectangle"))
+        assert not window.enable_task_button.isEnabled()
+        window.task_combo.setCurrentIndex(window.task_combo.findData("area_patrol"))
+        assert window.enable_task_button.isEnabled()
+        window.enable_task_button.click()
+        wait_until(window.task_buttons["start"].isEnabled)
+        assert window.spacing_input.value() == 4.
+    finally:
+        window.close()
+
+
 def test_area_patrol_mock_preview_spacing_execution(app):
     window = OperatorWindow("unused", mock=True)
     window.show()

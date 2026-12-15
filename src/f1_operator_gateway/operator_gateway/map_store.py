@@ -12,6 +12,9 @@ import yaml
 
 from .tracks import survey_segments
 
+WATER_FILES = (".water.yaml", ".water.pgm", ".water.meta.json")
+MAP_FILES = (".pbstream", ".pgm", ".yaml", ".track.json", *WATER_FILES)
+
 
 class MapStore:
     def __init__(self, workspace, timezone="Asia/Shanghai"):
@@ -65,6 +68,17 @@ class MapStore:
         pixels = cv2.imread(str(self.path(name, ".pgm")), cv2.IMREAD_GRAYSCALE)
         if pixels is None or not pixels.size:
             raise ValueError("地图 PGM 无法解析")
+        if meta.get("water_mode") is not None or any(self.path(name, s).exists() for s in WATER_FILES):
+            from f1_localization.map_io import read_water_layer
+            layer = read_water_layer(self.path(name, ".yaml"))
+            if layer:
+                _, meta, info, pixels = layer
+                meta.update(water_mode="outdoor", no_echo_radius_m=info["no_echo_radius_m"],
+                            water_capacity_exceeded=info.get("water_capacity_exceeded", False))
+            elif meta.get("water_mode") == "indoor":
+                minimum = pixels.min()/255. if meta.get("negate", 0) else 1. - pixels.max()/255.
+                if minimum >= free:
+                    raise ValueError("室内地图还没有确认的空闲栅格，请继续建图")
         return meta, pixels
 
     def display_map(self, name):
@@ -80,25 +94,32 @@ class MapStore:
         palette = np.zeros(256, dtype=np.uint8)
         palette[probability < float(meta["free_thresh"])] = 1
         palette[probability > float(meta["occupied_thresh"])] = 2
+        if meta.get("water_mode") == "outdoor":
+            palette[230] = 3
         data = palette[np.flipud(pixels)].tobytes()
         height, width = pixels.shape
         return dict(frame_id="map", width=width, height=height, resolution=float(meta["resolution"]),
+                    water_mode=meta.get("water_mode", "legacy"), no_echo_radius_m=meta.get("no_echo_radius_m"),
                     origin=dict(zip(("x", "y", "yaw"), map(float, meta["origin"]))), encoding="indexed8_zlib",
                     data_zlib_base64=base64.b64encode(zlib.compress(data, 1)).decode("ascii"))
 
     def catalog(self):
-        names = sorted({p.stem for p in self.root.iterdir()
+        names = sorted({p.stem.removesuffix(".water") for p in self.root.iterdir()
                         if not p.name.startswith(".") and p.suffix in (".pbstream", ".yaml", ".pgm")})
         result = []
         for name in names:
             entry = dict(name=name, valid=False, reason="", saved_at="", modified_ns=0)
             try:
-                files = [self.path(name, suffix) for suffix in (".pbstream", ".yaml", ".pgm")]
+                files = [self.path(name, suffix) for suffix in MAP_FILES]
                 modified = max(p.stat().st_mtime_ns for p in files if p.exists())
                 entry.update(modified_ns=modified, saved_at=datetime.fromtimestamp(
                     modified / 1e9, self.timezone).isoformat(timespec="seconds"))
-                self.validate(name)
-                entry["valid"] = True
+                meta, _ = self.validate(name)
+                entry.update(valid=True, water_mode=meta.get("water_mode", "legacy"),
+                             no_echo_radius_m=meta.get("no_echo_radius_m"))
+                if entry["water_mode"] == "outdoor":
+                    entry["water_resolution_m"] = float(meta["resolution"])
+                    entry["water_capacity_exceeded"] = meta["water_capacity_exceeded"]
             except Exception as exc:
                 entry["reason"] = str(exc)
             result.append(entry)
@@ -118,15 +139,20 @@ class MapStore:
         cells = np.full(pixels.shape, -1, dtype=np.int8)
         cells[probability < float(meta["free_thresh"])] = 0
         cells[probability > float(meta["occupied_thresh"])] = 100
+        if meta.get("water_mode") == "outdoor":
+            cells[pixels == 230] = 10
         track_path = self.path(name, ".track.json")
         track = json.loads(track_path.read_text()) if track_path.is_file() else {}
         return dict(survey=survey_segments(track.get("samples", [])), frame_id="map", revision=name + ":" + str(self.path(name, ".pgm").stat().st_mtime_ns),
                     resolution=float(meta["resolution"]) * stride,
+                    water_mode=meta.get("water_mode", "legacy"),
                     width=cells.shape[1], height=cells.shape[0],
                     origin=dict(zip(("x", "y", "yaw"), meta["origin"])),
                     data=np.flipud(cells).reshape(-1).tolist())
 
-    def reserve(self, requested, track=()):
+    def reserve(self, requested, track=(), water_mode="legacy"):
+        if water_mode not in ("indoor", "outdoor", "legacy"):
+            raise ValueError("未知建图模式")
         base = self.name(requested) or datetime.now(self.timezone).strftime("%Y%m%d_%H%M%S")
         for index in range(10000):
             name = base if index == 0 else f"{base[:74]}_{index:02d}"
@@ -137,7 +163,7 @@ class MapStore:
             except FileExistsError:
                 continue
             os.close(fd)
-            if any((self.root / (name + s)).exists() for s in (".pbstream", ".yaml", ".pgm", ".track.json")):
+            if any((self.root / (name + s)).exists() for s in MAP_FILES):
                 marker.unlink()
                 continue
             directory = self.root / (".snapshot-" + uuid.uuid4().hex)
@@ -148,7 +174,7 @@ class MapStore:
                 raise
             try:
                 transaction = dict(name=name, directory=str(directory), marker=str(marker),
-                                   stem=str(directory / name))
+                                   stem=str(directory / name), water_mode=water_mode)
                 if track:
                     track_path = directory / (name + ".track.json")
                     track_path.write_text(json.dumps(dict(frame_id="map", fields=[
@@ -162,6 +188,19 @@ class MapStore:
             return transaction
         raise ValueError("地图重名过多，请换一个名称")
 
+    @staticmethod
+    def export_resolution(transaction, default):
+        """Use the frozen water grid's pitch even after a gateway restart."""
+        if transaction.get("water_mode") != "outdoor":
+            return default
+        path = Path(transaction["stem"] + ".water.yaml")
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("缺少室外快照水域栅格参数")
+        resolution = float(yaml.safe_load(path.read_text(encoding="utf-8"))["resolution"])
+        if not .01 - 1e-8 <= resolution <= .5:
+            raise ValueError("室外快照栅格尺寸无效")
+        return resolution
+
     def publish(self, transaction):
         name = transaction["name"]
         directory = Path(transaction["directory"])
@@ -169,14 +208,19 @@ class MapStore:
         yaml_path = directory / (name + ".yaml")
         meta = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         meta["image"] = name + ".pgm"
+        mode = transaction.get("water_mode", "legacy")
+        if mode in ("indoor", "outdoor"):
+            meta["water_mode"] = mode
         yaml_path.write_text(yaml.safe_dump(meta, allow_unicode=True), encoding="utf-8")
         staged = object.__new__(MapStore)
         staged.root, staged.timezone = directory, self.timezone
-        staged.validate(name)
+        displayed, _ = staged.validate(name)
         destinations = [self.path(name, s) for s in (".pbstream", ".pgm", ".yaml")]
+        if displayed.get("water_mode") == "outdoor":
+            destinations[-1:-1] = [self.path(name, s) for s in WATER_FILES]
         if (directory / (name + ".track.json")).is_file():
             destinations.insert(-1, self.path(name, ".track.json"))
-        if any(p.exists() for p in destinations):
+        if any(self.path(name, suffix).exists() for suffix in MAP_FILES):
             raise ValueError("目标地图已存在，未覆盖；快照保留在 " + str(directory))
         linked = []
         try:
@@ -215,7 +259,7 @@ class MapStore:
                 sources.append(marker)
         else:
             directory = None
-            sources = [self.path(name, suffix) for suffix in (".yaml", ".pgm", ".pbstream", ".track.json")]
+            sources = [self.path(name, suffix) for suffix in MAP_FILES]
             sources = [p for p in sources if p.exists()]
         if any(p.is_symlink() or not p.is_file() for p in sources):
             raise ValueError("删除对象必须是普通文件，不能含符号链接或目录")
@@ -275,7 +319,7 @@ class MapStore:
                     continue
                 pbstream = directory / (name + ".pbstream")
                 if pbstream.is_file() and not pbstream.is_symlink() and pbstream.stat().st_size:
-                    result.append(dict(name=name, directory=str(directory),
+                    result.append(dict(name=name, directory=str(directory), water_mode=data.get("water_mode", "legacy"),
                         stem=str(directory / name), marker=str(self.root / ("." + name + ".reserved"))))
             except (OSError, ValueError, KeyError):
                 continue

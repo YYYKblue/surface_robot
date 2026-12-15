@@ -4,6 +4,7 @@ import math
 
 from f1_interfaces.msg import RawSentence
 from geometry_msgs.msg import PointStamped, Pose
+from std_msgs.msg import Header
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
@@ -85,13 +86,15 @@ class GnssPositions:
         def setting(name, default):
             return node.declare_parameter(name, default, ParameterDescriptor(read_only=True)).value
 
-        self.fixed_only = setting("require_fixed_position", False)
+        if not setting("require_fixed_position", True):
+            node.get_logger().warning("Ignoring require_fixed_position=false. Only RTK fixed GGA is supported.")
         self.frame = setting("antenna_frame", "gnss_ant1")
-        rate = setting("gnss_constraint_rate_hz", 2.0)
-        if not math.isfinite(rate) or rate <= 0:
-            raise ValueError("GNSS constraint rate must be finite and positive")
+        rate = setting("gnss_position_rate_hz", 10.0)
+        if not math.isfinite(rate) or not 0 < rate <= 50:
+            raise ValueError("GNSS position rate must be in (0, 50] Hz")
         self.period_ns = round(1e9 / rate)
         self.pub = node.create_publisher(PointStamped, "/f1/rtk/position_constraint", 10)
+        self.loss = node.create_publisher(Header, "/f1/rtk/position_lost", 10)
         node.create_subscription(RawSentence, "/f1/rtk/raw", self.raw, 50)
 
     def reset(self):
@@ -117,8 +120,10 @@ class GnssPositions:
         epoch = utc_nanoseconds(fix.utc)
         dt = (stamp - self.last_stamp) * 1e-9
         if (not fix.valid or epoch is None or not -90 < fix.latitude < 90
-                or fix.quality not in ((4,) if self.fixed_only else (1, 2, 4, 5))
+                or fix.quality != 4
                 or not 0 < fix.hdop <= 3 or fix.satellites < 5):
+            if self.consistent >= 3:
+                self.loss.publish(message.header)
             self.previous = None
             self.consistent = 0
             self.last_stamp = stamp
@@ -132,6 +137,8 @@ class GnssPositions:
         xy = site.project(fix.latitude, fix.longitude)
         consistent = (self.previous is not None and dt <= .5 and
                       math.dist(xy, site.project(*self.previous)) <= 2 + 3 * dt)
+        if not consistent and self.consistent >= 3:
+            self.loss.publish(message.header)
         self.previous = fix.latitude, fix.longitude
         self.consistent = self.consistent + 1 if consistent else 1
         if self.consistent < 3 or stamp - self.last_published < self.period_ns:

@@ -12,9 +12,36 @@ const auto kMaxHold = cc::FromMilliseconds(20);
 const auto kHistory = cc::FromSeconds(2.);
 }
 
-thread_local const HeadingHistory* wt102_heading = nullptr;
+thread_local HeadingHistory* wt102_heading = nullptr;
 
-void HeadingHistory::Clear() { samples_.clear(); ++segment_; }
+void HeadingHistory::Clear() {
+  samples_.clear();
+  still_since_.reset();
+  previous_pose_.reset();
+  bias_.reset();
+  ++segment_;
+}
+
+void HeadingHistory::ObservePose(Time stamp, const Eigen::Vector2d& xy, double yaw) {
+  // Only matched lidar poses may certify a stationary interval. A motionless
+  // position fix alone cannot rule out a turn about the antenna.
+  if (!stationary_calibration || bias_) return;
+  if (!still_since_ || !previous_pose_ || stamp <= *previous_pose_ ||
+      stamp - *previous_pose_ > cc::FromSeconds(.2) || (xy - still_xy_).norm() > .04 ||
+      std::abs(std::remainder(yaw - still_yaw_, 2*M_PI)) > .008) {
+    still_since_ = stamp;
+    still_xy_ = xy;
+    still_yaw_ = yaw;
+  }
+  previous_pose_ = stamp;
+  const double seconds = cc::ToSeconds(stamp - *still_since_);
+  if (seconds < 1.5) return;
+  const auto delta = Delta(*still_since_, stamp);
+  if (delta && std::abs(*delta / seconds) < .02) {
+    bias_ = *delta / seconds;
+  }
+  still_since_.reset();
+}
 
 void HeadingHistory::Add(Time stamp, uint64_t stream, double rate) {
   if (!std::isfinite(rate)) {
@@ -25,6 +52,7 @@ void HeadingHistory::Add(Time stamp, uint64_t stream, double rate) {
       (stamp <= samples_.back().stamp || stamp - samples_.back().stamp > kMaxGap))) {
     Clear();
   }
+  rate -= bias_.value_or(0.);
   double angle = 0.;
   if (!samples_.empty()) {
     const auto& previous = samples_.back();

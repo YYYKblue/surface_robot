@@ -1,6 +1,6 @@
 # F1 激光雷达与 GNSS 建图
 
-Cartographer 以 PAVO2 的 `/pavo2_scan` 做局部扫描匹配。默认启用 WTRTK-982 主天线的水平位置约束。没有合格卫星观测时，激光仍可独立建图。
+Cartographer 以 PAVO2 的 `/pavo2_scan` 做局部扫描匹配。App 按室内、室外选择传感器。命令行省略模式时沿用旧版入口。详见[两种水域的操作、快照和验收](../../docs/WATER_MAPPING_AND_PATROL.md)。
 
 ```bash
 ros2 launch f1_mapping_bringup lidar_mapping.launch.py
@@ -23,8 +23,10 @@ ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_rviz:=true
 | --- | --- |
 | `scan_topic` | `/pavo2_scan` |
 | `configuration_directory` | 本包的 `config/` |
-| `use_rtk` | 默认 `true`。设为 `false` 使用纯雷达基线 |
-| `configuration_basename` | 自动选择 `rtk_mapping.lua` 或 `pavo2_2d.lua`，也可指定自定义配置 |
+| `water_mode` | `indoor` 启用雷达和 WT102，`outdoor` 再启用固定解和独立水域图。默认 `legacy` 沿用原有开关 |
+| `no_echo_radius_m` | 室外默认 3 m，范围 0.1–30 m，至少一个栅格 |
+| `use_rtk` | 旧模式默认 `true`，设为 `false` 可做纯雷达对照 |
+| `configuration_basename` | 自动选择 `indoor_mapping.lua`、`rtk_mapping.lua` 或 `pavo2_2d.lua`，也可指定自定义配置 |
 | `lidar_extrinsics_file` | 本包的 `config/lidar_planar.yaml` |
 | `publish_lidar_tf` | `true`；已有安装 TF 时设为 `false` |
 | `resolution` | `0.05`，输出栅格的米/格 |
@@ -38,11 +40,11 @@ ros2 launch f1_mapping_bringup lidar_mapping.launch.py --show-args
 
 ## 无回波区域
 
-建图使用普通扫描 `/pavo2_scan`。真实回波为射线经过的空间和回波终点提供栅格证据。原始零距离、无效值及超出雷达消息量程的读数跳过。某处从未被有效射线观测时保持未知，后续无回波也不会擦除先前已观测的栅格。整圈无有效回波时，即便 ANT1 的位置持续更新，也不会沿船的航迹生成自由空间。旧环境变量 `F1_MAPPING_BACKEND` 和 `F1_NO_ECHO_RADIUS_M` 已退出建图入口。已有地图的栅格保留当时的观测结果。
+普通扫描 `/pavo2_scan` 中无效束不进入 Cartographer，原始 `/map` 保留真实岸线。仅 `water_mode:=outdoor` 另订阅 `/pavo2_scan/water`。完成岸边配准、固定解和航向有效时，连续两帧同方向原始无回波在指定半径内推定空闲。失效束、扫描缺失和已知占用背后不补画。真实回波从雷达安装位置沿射线更新实测空闲，重复接触记录为占用。独立 `/f1/water_map` 支持室外巡游。已保存的旧图保持原样。
 
 ## RTK 位置融合
 
-驱动在 `/f1/rtk/fix` 发布 ANT1 的 WGS84 位置。融合节点读取 `/f1/rtk/raw` 中的 GGA，以同一条报文的 UTC、解质量、卫星数和 HDOP 检查位置。默认接受质量码 1、2、4、5，至少 5 颗卫星，HDOP 在 (0, 3]。观测超过 0.5 秒、历元重复或连续位置跳变时会被过滤。连续三个合格位置通过检查后，以最高 2 Hz 发布水平位置约束。
+驱动在 `/f1/rtk/fix` 发布 ANT1 的 WGS84 位置。建图和定位读取 `/f1/rtk/raw` 中的 GGA，仅接收质量码 4 的固定解。至少 5 颗卫星，HDOP 在 (0, 3]。过滤超过 0.5 秒、历元重复和跳变观测。连续三个合格位置后，`/f1/rtk/position_constraint` 最高 10 Hz，后端位姿图最高 2 Hz。失去固定解时发送 `/f1/rtk/position_lost`，中断则依靠时效判断。
 
 `base_link → gnss_ant1` 的平移为 x = −0.191 m、y = +0.213 m。Cartographer 以 ANT1 为跟踪原点，船体姿态来自雷达扫描匹配。后端平移权重默认 0.5，旋转权重为零。千寻差分可提高 GGA 定位质量。硬件配置和质量判定见 [RTK 驱动](../f1_rtk_driver/README.md)。
 
@@ -61,16 +63,16 @@ ros2 bag record -o lidar_gga /pavo2_scan /f1/rtk/raw /f1/rtk/fix /f1/rtk/status 
 先加载工作空间，确保 PAVO2 雷达和 RTK 驱动运行。启用后默认打开板载 UART 并接收 WT102 的 Z 轴角速度。GGA 仍只约束天线水平位置。下列命令用于独立建图和录制输入，分两个终端执行。
 
 ```bash
-ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_wt102_heading:=true
-ros2 bag record -o wt102_survey /pavo2_scan /f1/rtk/raw /f1/wt102/sample /tf_static
+ros2 launch f1_mapping_bringup lidar_mapping.launch.py water_mode:=outdoor resolution:=0.20 no_echo_radius_m:=3.0
+ros2 bag record -o wt102_survey /pavo2_scan /pavo2_scan/water /f1/rtk/raw /f1/wt102/sample /tf_static
 ```
 
-`use_wt102_heading` 默认关闭。若 UART 已由独立采集节点打开，建图时加 `start_wt102_driver:=false`。串口可通过 `wt102_port:=/dev/ttyTHS1` 指定。固定地图定位通过同一个开关启用，默认等待操作者设置初始位姿。App 受管建图在启动 `operator_system.launch.py` 时传同一个 `use_wt102_heading:=true`。
+新模式均自动使用 WT102。旧模式可选 `use_wt102_heading:=true`，默认关闭。已有独立采集节点时加 `start_wt102_driver:=false`，串口默认 `wt102_port:=/dev/ttyTHS1`。固定地图定位按已保存的模式自动恢复，默认等待操作者设置初始位姿。
 
 **从岸边驶向开阔水面**
 
-1. 在岸边有稳定回波的位置启动，缓慢沿岸移动几米。等 App 显示“地理参考已建立”，并确认 GGA 和连续航向可用。也可执行 `ros2 topic echo /f1/survey/status`，检查 `registered`、`position_fresh` 和 `heading_valid`。未配准时，岸边扫描仍可建图。
-2. 超过 0.35 s 没有新的有效扫描匹配时，`source=gnss_imu` 表示船位来自最新合格 GGA，航向来自最近一次雷达位姿与连续 WT102 Z 角速度积分。天线到船中心使用已有安装偏移。默认 GGA 输出最高 2 Hz，位置最多沿用 1 s。湖心保持未知，App 在独立图层上画航迹。受管建图可在湖心保存已观测的岸线。
+1. 在有稳定回波的位置静置约 3–5 秒，观察 `gyro_calibrated` 校准状态，再沿岸缓慢移动数米。等 App 显示“地理参考已建立”，检查 `/f1/survey/status` 的 `registered`、`position_fresh`、`heading_valid` 和 `water_updating`。未配准时仍可积累岸边扫描。
+2. 弱匹配或超过 0.15 s 没有新的可靠匹配时，`source=gnss_imu` 表示固定解提供位置，最近一次航向参考和连续 WT102 Z 角速度积分提供朝向。位置最多沿用 0.5 s，速度预测最多 0.2 s。室外水域图依据实际扫描继续更新，App 单独绘制航迹。
 3. 回波恢复时，前端用同一船位和航向投影真实回波。有附近岸线时进行扫描匹配，新岸线从估计位置开始写入。首次落点带有 GNSS 和积分误差。相隔较远的岸段会切换局部子图，以限制 Nano 上单个子图的尺寸。
 4. GGA 过期或航向积分不可用且无回波时，状态为 `unavailable`，航迹在这里分段。GGA 恢复且航向连续时可接着定位。WT102 重连、样本时间倒退或间隔超过 50 ms 会切断积分。丢失航向后，需要有可识别的岸线重新匹配，固定地图也可重新给定初始位姿。WT102 不能独立确定真北，船有横漂时仍按船体转动更新航向。
 
@@ -78,11 +80,11 @@ WT102 对扫描间的短时外推使用 2 s 样本缓存，末端最多外推 20
 
 本包在 ROS 2 Cartographer 2.0.9004 的静态库上编译匹配版本的外推器、二维前端和子图插入代码。对应上游文件和内部头文件保留 Apache 2.0 许可证。其他 Cartographer 版本可运行标准模式。[上游源码](https://github.com/ros2/cartographer/tree/1489fc933b6e0b1da936ca08af462abe559dd02e/cartographer/mapping)
 
-同一录包分别启用和关闭 `use_wt102_heading`，每次重新启动建图，播放相同的三个输入话题。使用仿真时钟时不会启动串口驱动。安装 TF 由建图入口发布。
+复现室外模式时播放四个输入话题。使用仿真时钟不会启动串口驱动。安装 TF 由建图入口发布。
 
 ```bash
-ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_sim_time:=true use_wt102_heading:=true
-ros2 bag play wt102_survey --clock 100 --topics /pavo2_scan /f1/rtk/raw /f1/wt102/sample
+ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_sim_time:=true water_mode:=outdoor resolution:=0.20
+ros2 bag play wt102_survey --clock 100 --topics /pavo2_scan /pavo2_scan/water /f1/rtk/raw /f1/wt102/sample
 ```
 
 对比同一已知转角、回到起点时的朝向，以及往返岸线的重影宽度。现场接线、单独串口采集和测量类型见[WT102 驱动](../f1_wt102_driver/README.md)。

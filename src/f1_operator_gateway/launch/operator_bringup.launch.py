@@ -28,7 +28,9 @@ def nodes(context):
         if not path.is_file():
             raise ValueError(f"{argument} parameter file does not exist or is not a file: {path}")
         return str(path)
-    derived = profile(value("map"), allow_empty_water=value("use_wt102_heading") == "true" and value("use_rtk") == "true")
+    outdoor = Path(value("map")).expanduser().with_suffix(".water.yaml").is_file()
+    derived = profile(value("map"), allow_empty_water=outdoor or (
+        value("use_wt102_heading") == "true" and value("use_rtk") == "true"))
     unavailable = {}
     result = []
     if value("start_localization") == "true":
@@ -58,7 +60,7 @@ def nodes(context):
             "scan_topic": value("scan_topic"), "output_enabled": value("output_enabled"),
             "localization_status_topic": "/f1_localization/localization_status",
         }))
-    if "area_patrol" in derived.errors:
+    if "area_patrol" in derived.errors and not outdoor:
         unavailable["area_patrol"] = derived.errors["area_patrol"]
     else:
         result.append(Node(package="f1_area_patrol", executable="area_patrol", output="screen",
@@ -67,7 +69,7 @@ def nodes(context):
     if value("start_gateway") == "true":
         result.append(Node(package="f1_operator_gateway", executable="f1_operator_gateway", output="screen",
             parameters=[dict(bind_address=value("bind_address"), port=int(value("port")),
-                             scan_topic=value("scan_topic"), localization_prefix="/f1_localization",
+                             scan_topic=value("scan_topic"), outdoor_map=outdoor, localization_prefix="/f1_localization",
                              task_unavailable_reasons=ParameterValue(json.dumps(unavailable), value_type=str))]))
     return result
 

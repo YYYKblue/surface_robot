@@ -2,7 +2,7 @@
 
 人工暂停续跑、取消及地图删除／卸载的接口和使用边界见[功能说明](TASK_PAUSE_AND_MAP_MANAGEMENT.md)。
 
-独立 RTK 链路更新于 2026-11-27，清洗速度链路更新于 2026-11-16，其余架构核对基线为 2026-11-12。`9db6798` 为历史配置修复基线，不代表当前代码版本。本文依据源码、launch、YAML 与测试整理。操作入口见[根 README](../README.md)，目标机安装见[部署指南](../DEPLOY_NANO.md)。历史验证记录只说明当时的测试结果，不能用来证明当前实船状态。
+水域建图、定位和巡游更新于 2026-12-15。[现场操作与观测规则](WATER_MAPPING_AND_PATROL.md) · [根 README](../README.md) · [部署指南](../DEPLOY_NANO.md)。其余历史验证记录仅说明当时的软件和现场状态。
 
 ## 1. 项目组成与依赖
 
@@ -12,7 +12,8 @@
 |---|---|---|
 | `f1_lidar_driver` | [pavo2_scan_node.cpp](../src/f1_lidar_driver/src/pavo2_scan_node.cpp)、`vendor/pavo2_sdk/` | 连接雷达、发布扫描，不发布安装 TF |
 | `f1_rtk_driver` | [串口节点](../src/f1_rtk_driver/wit_rtk/node.py) | WTRTK-982 独立采集，发布主天线位置和质量 |
-| `f1_mapping_bringup` | [lidar_mapping.launch.py](../src/f1_mapping_bringup/launch/lidar_mapping.launch.py)、`config/pavo2_2d.lua` | Cartographer 雷达与 GNSS 辅助建图、地图发布、平面安装 TF |
+| `f1_wt102_driver` | [uart.py](../src/f1_wt102_driver/f1_wt102_driver/uart.py) | 板载串口采集 WT102 角速度和相对角度 |
+| `f1_mapping_bringup` | [lidar_mapping.launch.py](../src/f1_mapping_bringup/launch/lidar_mapping.launch.py)、[water_survey.cpp](../src/f1_mapping_bringup/src/water_survey.cpp) | 室内雷达与陀螺，室外固定解、雷达与陀螺，独立水域栅格和快照 |
 | `f1_localization` | [localization_node.py](../src/f1_localization/f1_localization/localization_node.py)、`localization.py`、`map_io.py` | 冻结地图、初始位姿、轨迹生命周期、定位门控和栅格读取 |
 | `f1_pool_cleaning` | [controller_node.py](../src/f1_pool_cleaning/f1_pool_cleaning/controller_node.py)、`autonomous.py`、`mission.py`、`map_profile.py`、`open_route.py` | 矩形任务及两类任务共用的简单靠近、沿墙、覆盖、感知实现 |
 | `f1_l_cleaning` | [controller_node.py](../src/f1_l_cleaning/f1_l_cleaning/controller_node.py)、`route.py`、`topics.py` | 继承共享控制器，提供开放多段路线及 `/l_cleaning/*` 接口 |
@@ -24,7 +25,7 @@
 | `operator_app/underwater.py` | [underwater.py](../operator_app/underwater.py) | 独立水下连接、箭头面板、控制代次和新鲜度门控 |
 | `under_control` | [server.py](../under_control/server.py)、`session.py`、`serial_worker.py`、`protocol.py` | H7 网络网关、会话与串口请求/回包；独立 Python 服务，不是 ROS 包 |
 
-`f1_localization` 依赖接口和建图配置包，建图配置包再依赖雷达驱动与 RTK 驱动的报文解析库。因此 `--packages-up-to f1_localization` 构建五个仓库包，`--packages-up-to f1_operator_gateway` 构建十个。`--packages-up-to f1_rtk_driver` 构建 `f1_interfaces` 和 RTK 驱动。雷达和 RTK 驱动各自独立启动。
+`--packages-up-to f1_localization` 构建六个仓库包，`--packages-up-to f1_operator_gateway` 构建十一个。`--packages-up-to f1_rtk_driver` 构建 `f1_interfaces` 和 RTK 驱动。雷达、RTK 各自独立启动，WT102 默认由新建图和定位会话管理。
 
 ## 2. 数据与控制流
 
@@ -33,6 +34,13 @@ flowchart LR
     RTK[WTRTK-982] -->|GGA| R[f1_rtk_driver]
     R -->|raw GGA| GNSS[ANT1 平面位置约束]
     GNSS --> SLAM
+    IMU[WT102 机体 Z 角速度] --> SLAM
+    L -->|/pavo2_scan/water| W[室外水域图]
+    SLAM -->|配准位姿与岸线| W
+    W -->|/f1/water_map| G
+    W -->|保存的可巡游栅格| PTRL[弓字巡游]
+    LOC -->|patrol_ready| PTRL
+    PTRL -->|任务租约与命令| B
     R --> REC[ROS 订阅与录包]
     L[PAVO2 驱动] -->|/pavo2_scan| SLAM[Cartographer 建图或固定地图定位]
     L --> P[墙线感知]
@@ -52,11 +60,11 @@ flowchart LR
     B <-->|CTRL / ACK / IMU| MCU[F103]
 ```
 
-RTK 的 `fix` 给出主天线的 WGS84 经纬度。适配器按 GGA 的 UTC 和位置质量筛选观测，通过 `FixedFramePoseData` 添加 ANT1 的平移约束。建图保存地理原点和地图配准，固定地图定位在人工初始化后融合位置。任务继续从 Cartographer 取得地图内位姿。[RTK 坐标和话题](../src/f1_rtk_driver/README.md#数据约定)
+RTK 的 `fix` 给出主天线的 WGS84 经纬度。融合读取 `/f1/rtk/raw` 中的 GGA，限定质量码 4。前端最高 10 Hz，用位置与锚定的 WT102 航向推算湖心船位。后端通过 `FixedFramePoseData` 添加 ANT1 平移约束。建图保存地理原点和地图配准，重载后仍需手工初始化。[RTK 坐标和话题](../src/f1_rtk_driver/README.md#数据约定)
 
 Nano 的雷达和 RTK 分别由 `pavo2-scan.service`、`f1-rtk.service` 开机采集。App 网关在待机时等待建图或选图请求，再启动对应的 Cartographer 进程。GGA 为 20 Hz 时，后端默认最多接收 2 Hz 的合格位置。所有地图均由操作者提供初始位姿。[Nano 部署与检查](../DEPLOY_NANO.md#gnss-辅助建图与定位)
 
-图中的网关任务服务调用与初始位姿调用分别进入控制器和定位管理器。IMU 由桥发布，但当前建图和固定地图定位均不融合 IMU 或轮速。TF 链为 `map → odom → base_link → pavo2s_frame`；雷达静态安装参数来自 `f1_mapping_bringup/config/lidar_planar.yaml`。建图 Lua 的跟踪帧为 `pavo2s_frame`，纯定位 Lua 的跟踪帧为 `base_link`，对外船体位姿都使用 `map → base_link`。
+桥接 IMU 遥测与 WT102 采集相互独立。当前只融合 WT102 机体 Z 角速度，使用匹配航向或人工初始航向作为参考。TF 链为 `map → odom → base_link → pavo2s_frame`，雷达静态参数来自 `f1_mapping_bringup/config/lidar_planar.yaml`。室内使用 `base_link` 跟踪，RTK 融合使用 `gnss_ant1`，历史纯雷达建图使用 `pavo2s_frame`。对外船体位姿都使用 `map → base_link`。
 
 水下仅需要前后与转向手动控制，网关和串口桥合并在 `under_control` 进程中，无须接入 ROS 话题、地图或任务租约。`server.py` 处理 `under-operator-v1`，`session.py` 负责控制权、代次和停止握手，`serial_worker.py` 独立检查输入期限并串行完成半双工请求/回包，`protocol.py` 对接 H7 V4。App 两个 worker 独立运行；水面自动任务锁、某一连接断线或过期仅影响对应设备。全局手动停止、窗口失焦和进入文本/数值编辑会清除两台手动意图，不能取消自动任务或覆盖 H7 遥控优先权。
 
@@ -71,7 +79,7 @@ Nano 的雷达和 RTK 分别由 `pavo2-scan.service`、`f1-rtk.service` 开机�
 | `f1_rtk_driver rtk.launch.py` | RTK 串口、主天线位置 | 自动识别持续输出 GGA 的 CH340，可换 USB 插口 |
 | `f1_lidar_driver lidar.launch.py` | 仅雷达驱动 | 没有同一设备的常驻驱动实例 |
 | `f1_mapping_bringup lidar_mapping.launch.py` | 建图、地图发布、可选安装 TF/RViz | 已有扫描，未运行固定地图定位 |
-| `f1_localization localization.launch.py` | 冻结地图定位和门控 | 地图三件套与扫描已准备 |
+| `f1_localization localization.launch.py` | 冻结地图定位和门控 | 主地图三件套，室外还需配套水域图 |
 | `f1_pool_cleaning pool_bringup.launch.py` | 定位、bridge、矩形感知与控制器 | 传入适配矩形任务的 `map:=` |
 | `f1_l_cleaning l_bringup.launch.py` | 定位、bridge、L 感知与控制器 | 传入含有效开放直墙链的 `map:=` |
 | `f1_operator_gateway operator_gateway.launch.py` | 仅网关 | 复用已运行的 ROS 节点 |

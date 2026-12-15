@@ -205,7 +205,7 @@ class LocalizationGate:
         return (-margin <= x <= self.config.length_m + margin
                 and -margin <= y <= self.config.width_m + margin)
 
-    def update(self, now_ns, trajectory_active, pose, scan):
+    def update(self, now_ns, trajectory_active, pose, scan, *, registered_fix_with_heading=False):
         self.trajectory_active = bool(trajectory_active)
         self.pose = pose
         self.scan = scan
@@ -261,33 +261,36 @@ class LocalizationGate:
                 return self.ready
         self.last_pose = pose
 
-        if scan is None or scan.stamp_ns <= 0:
-            self.state, self.ready = "LOCALIZATION_CHECK", False
-            self.reason = "laser scan unavailable"
-            self.stable_since_ns = None
-            return self.ready
-        scan_age = (now_ns - scan.stamp_ns) / 1e9
-        if scan_age < 0 or scan_age >= self.config.scan_max_age_sec:
-            self.state, self.ready = "LOCALIZATION_CHECK", False
-            self.reason = "laser scan is stale"
-            self.stable_since_ns = None
-            return self.ready
-        if scan.valid_fraction < self.config.scan_valid_fraction_min:
-            self.state, self.ready = "LOCALIZATION_CHECK", False
-            self.reason = "laser scan has too few valid returns"
-            self.stable_since_ns = None
-            return self.ready
-        if scan.overlap_fraction is None:
-            self.state, self.ready = "LOCALIZATION_CHECK", False
-            self.reason = "scan to map overlap is unknown"
-            self.stable_since_ns = None
-            return self.ready
-        if scan.overlap_fraction < self.config.scan_overlap_min:
-            self.state, self.ready = "LOCALIZATION_CHECK", False
-            self.reason = (f"scan/map overlap too low: {scan.overlap_fraction:.2f} "
-                           f"< {self.config.scan_overlap_min:.2f}")
-            self.stable_since_ns = None
-            return self.ready
+        # The independent patrol gate may use a georeferenced fixed
+        # position and continuous anchored yaw. Cleaning always checks scans.
+        if not registered_fix_with_heading:
+            if scan is None or scan.stamp_ns <= 0:
+                self.state, self.ready = "LOCALIZATION_CHECK", False
+                self.reason = "laser scan unavailable"
+                self.stable_since_ns = None
+                return self.ready
+            scan_age = (now_ns - scan.stamp_ns) / 1e9
+            if scan_age < 0 or scan_age >= self.config.scan_max_age_sec:
+                self.state, self.ready = "LOCALIZATION_CHECK", False
+                self.reason = "laser scan is stale"
+                self.stable_since_ns = None
+                return self.ready
+            if scan.valid_fraction < self.config.scan_valid_fraction_min:
+                self.state, self.ready = "LOCALIZATION_CHECK", False
+                self.reason = "laser scan has too few valid returns"
+                self.stable_since_ns = None
+                return self.ready
+            if scan.overlap_fraction is None:
+                self.state, self.ready = "LOCALIZATION_CHECK", False
+                self.reason = "scan to map overlap is unknown"
+                self.stable_since_ns = None
+                return self.ready
+            if scan.overlap_fraction < self.config.scan_overlap_min:
+                self.state, self.ready = "LOCALIZATION_CHECK", False
+                self.reason = (f"scan/map overlap too low: {scan.overlap_fraction:.2f} "
+                               f"< {self.config.scan_overlap_min:.2f}")
+                self.stable_since_ns = None
+                return self.ready
 
         if self.stable_since_ns is None:
             self.stable_since_ns = now_ns

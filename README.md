@@ -6,7 +6,7 @@
 
 人工暂停续跑、取消及地图删除／卸载的接口和使用边界见[功能说明](docs/TASK_PAUSE_AND_MAP_MANAGEMENT.md)。
 
-2026-11-27 更新 RTK 位置辅助建图定位与无回波处理。目标环境为 Ubuntu 22.04 / ROS 2 Humble，机器人端运行于 ARM64 Nano，操作员端为无需安装 ROS 的 Qt App。
+2026-12-15 新增[室内外水域建图、重定位和长边弓字巡游](docs/WATER_MAPPING_AND_PATROL.md)。目标环境为 Ubuntu 22.04 / ROS 2 Humble，机器人端运行于 ARM64 Nano，操作员端为无需安装 ROS 的 Qt App。
 
 F103 控制链现对接仓库内 `under/F103firmware` 的协议 v3：手动主电机输出支持整数 0–100，Windows App 提供滑条、数值输入和快捷值，反馈区分设定值、固件报告值与目标 PWM；RC 原始通道独立用于诊断。旧固件协议会明确阻止控制。新标度 25% 为 PWM 偏移 100 μs，旧 25 档为 125 μs；自主清洗的纠偏、靠近和换边保留新 25% 输出，沿墙前进辅助由 App 0–100 设置映射为 0–50 输出，实际效果需实船验证。接口包、桥接、网关、依赖节点和 Windows App 应一起升级，见[协议与迁移](src/f1_nano_bridge/README.md#f103-v3-连续输出2026-11-11)。
 
@@ -31,7 +31,7 @@ F103 控制链现对接仓库内 `under/F103firmware` 的协议 v3：手动主�
 | [`f1_operator_gateway`](src/f1_operator_gateway/README.md) | 水面 App 的 WebSocket 手动控制、任务服务和遥测入口（8765） |
 | [`under_control/`](under_control/README.md) | 独立水下 H7 网关、会话与 RS485 桥（8766），由 systemd 托管，不依赖 ROS |
 | [`operator_app/`](operator_app/README.md) | Qt 操作员界面，包含建图/选图、底图、实时位姿、实际轨迹、手动输入和任务按钮 |
-| `maps/` | 地图三件套直接存放于此；被 Git 忽略，克隆仓库不包含；日常同步保留 Nano 地图，首次部署或明确更新地图时单独传输 |
+| `maps/` | 主地图三件套、室外配套 `.water.*` 和可选 `.track.json`。地图被 Git 忽略，日常同步保留 Nano 地图，首次部署或更新地图时按同名整组传输 |
 | `docs/`、`tools/` | 开发验收、历史试验记录和离线路线示意工具 |
 
 仓库共有十一个 ROS 功能包，另有独立的 `under_control/` Python 服务。PAVO2 驱动与 SDK 已迁入 `f1_lidar_driver`；本地固件源码位于 `under/F103firmware`、`under/black/H7_under` 与 `under/blue/H7_under_blue`。`under/` 和地图目录被 Git 忽略，重新克隆后需另行准备；本页测试使用当前 PC 本地固件副本。Nano 双机部署同步 `src/`、`under_control/`、文档和工具，不需要 Windows App 或固件工程，命令见 [Nano 部署指南](DEPLOY_NANO.md#3-pc把源码和文档传到-nano)。Nano 编译与旧雷达服务迁移流程见[驱动说明](src/f1_lidar_driver/README.md)。旧 ZMQ 网关和旧 UI 协议已移除。
@@ -52,7 +52,7 @@ Qt App ←→ WebSocket :8765 ←→ 网关 → f1_nano_bridge ←→ F103
 
 同一 App 可同时操作水面 W/A/S/D 与水下箭头；两条连接和控制状态独立。水下 ←/→ 为左转/右转；顶部“两台手动停止”仅撤销两台手动输出，不取消水面自动任务。H7 不接入时 `under-control.service` 常驻等待，接入后自动发现并停止握手，重连不恢复旧运动。2026-11-12 已在 Nano 启用新服务并禁用旧 H7 桥，当时 H7 缺席，实机动作尚未验收，见[部署记录](docs/UNDER_CONTROL_NANO_DEPLOYMENT.md)。
 
-建图用雷达匹配估计船头方向，RTK 仅提供主天线水平位置。无回波区域保持未知。清洗加载已有 `.pbstream` 后，通过 App 或 RViz 指定船中心和船头方向。定位达到 `LOCALIZATION_READY` 后才可开始任务。建图与固定地图定位应择一运行，避免重复发布地图和 TF。
+App 新建时选择室内或室外。室内依靠激光雷达与 WT102。室外从岸边完成配准，单天线 RTK 只接收固定解位置，雷达匹配和 WT102 共同维持航向。健康扫描中的连续无回波在限定距离内计为推定空闲，位于独立水域层。加载已建地图后手工指定船中心和船头方向。湖心只需巡游定位就绪，沿墙清洗仍须雷达匹配就绪。建图与固定地图定位应择一运行，避免重复发布地图和 TF。
 
 | 任务 | 启动入口 | 任务接口 | 示例地图 |
 |---|---|---|---|

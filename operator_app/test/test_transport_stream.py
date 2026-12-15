@@ -12,6 +12,7 @@ except ImportError:
     from PyQt5.QtWidgets import QApplication
 
 from operator_app import map_decoder
+from operator_app.map_canvas import MapCanvas
 from operator_app.map_decoder import MapDecoder, prepare_map
 from operator_app.transport import SocketWorker
 
@@ -155,6 +156,20 @@ def test_compressed_map_preserves_geometry_and_vertical_orientation(app):
     packet["map"]["width"] = 2
     with pytest.raises(ValueError):
         prepare_map(packet)
+
+
+def test_direct_water_preview_requires_outdoor_mode_and_valid_raster(app):
+    mapping = compressed_map()["map"]
+    mapping["data_zlib_base64"] = base64.b64encode(zlib.compress(bytes([0, 1, 2, 3, 1, 0]))).decode()
+    assert MapCanvas._make_map_image(mapping) is None
+    mapping["water_mode"] = "outdoor"
+    canvas = MapCanvas()
+    canvas.set_telemetry(dict(type="map", **mapping))
+    assert canvas.map_image.pixelIndex(0, 0) == 3
+    assert canvas.map_image.pixelColor(0, 0).rgb() == map_decoder.MAP_COLORS[3]
+    for broken in (base64.b64encode(b"broken").decode(), None):
+        assert MapCanvas._make_map_image(dict(mapping, data_zlib_base64=broken)) is None
+    canvas.close()
 
 
 def test_map_decode_keeps_latest_and_reset_rejects_running_result(app, monkeypatch):

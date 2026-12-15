@@ -496,7 +496,13 @@ def test_map_callback_defers_all_grid_work_and_commits_revision_with_ready_resul
     message = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=2, nanosec=0)))
     previous = node.map_data
     node._map(message)
-    assert offered == [(message, {"frozen": True})]
+    node._map(message, water=True)
+    assert offered == [(message, {"frozen": True, "water": False})]
+    node.runtime["water_mode"] = "outdoor"
+    node._map(message)
+    node._map(message, water=True)
+    assert len(offered) == 2
+    assert offered[-1] == (message, {"frozen": True, "water": True})
     node._publish_map()
     assert node.map_data is previous and node.map_revision == 7
     node._publish_map()

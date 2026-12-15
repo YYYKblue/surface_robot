@@ -120,7 +120,13 @@ class TaskControl:
         value["ready"] = (value["fresh"] and value.get("ready") is True
                           and value.get("state") == "LOCALIZATION_READY"
                           and self.initial_pose_stamp is None)
+        value["patrol_ready"] = (value["fresh"] and self.initial_pose_stamp is None
+                                 and value.get("patrol_ready", value["ready"]) is True)
         return value
+
+    @staticmethod
+    def _task_localized(kind, loc):
+        return loc["patrol_ready"] if kind == "area_patrol" else loc["ready"]
 
     def _tasks_busy(self):
         return bool(self.command_pending or self.task_locks or self._runtime_busy())
@@ -141,7 +147,7 @@ class TaskControl:
         if not self.task_clients[kind]["start"].service_is_ready():
             add("task_service", "清洗任务服务不可用")
         loc = self._localization_view()
-        if not loc["ready"]:
+        if not self._task_localized(kind, loc):
             add("localization", "等待定位稳定" if loc["fresh"] else "定位状态未收到或已过期")
         if not value.get("map_id") or value.get("map_id") != loc.get("map_id"):
             add("map", "任务与定位地图不一致或尚未确认")
@@ -188,7 +194,7 @@ class TaskControl:
         if self.uncertain_tasks or self.task_locks - {kind}:
             return "其他任务占用或操作结果未确认"
         loc = self._localization_view()
-        if not loc["ready"] or not task.get("map_id") or task["map_id"] != loc.get("map_id"):
+        if not self._task_localized(kind, loc) or not task.get("map_id") or task["map_id"] != loc.get("map_id"):
             return "定位未就绪或地图不匹配"
         if (task.get("task_type") != kind or not task.get("run_id")
                 or task.get("phase") != "PAUSED" or task.get("pause_kind") != "user"):
@@ -513,7 +519,8 @@ class TaskControl:
             if task["fresh"]:
                 history.update(task.get("map_id"), task.get("run_id"),
                     getattr(self, "pose", None),
-                    recording=(task.get("phase") not in TERMINAL | {"PAUSED", "ACQUIRING", "PLANNING"} and loc["ready"]
+                    recording=(task.get("phase") not in TERMINAL | {"PAUSED", "ACQUIRING", "PLANNING"}
+                               and self._task_localized(kind, loc)
                                and loc.get("map_id") == task.get("map_id")),
                     epoch=(loc.get("trajectory_id"), loc.get("initial_pose_stamp_ns")))
             else:

@@ -1,6 +1,5 @@
-"""Bank-relative sweep geometry shared in behavior with Robot B's h7_surface_coverage."""
+"""Candidate sweep directions and boustrophedon ordering on original map cells."""
 from dataclasses import dataclass
-import heapq
 import math
 
 import cv2
@@ -108,167 +107,118 @@ def across_heading(cells, reference, resolution, track):
     return best_yaw
 
 
-class SweepGrid:
-    """Integer grid with X along the work lines and Y across them."""
-    def __init__(self, mask, origin, basis, pitch):
-        self.mask, self.origin, self.basis, self.pitch = mask, origin, basis, pitch
+def envelope(mask):
+    """Convex hull of cell centres. Only used for bounds and trial directions."""
+    # Two extrema per row suffice, even for a large lake with many islands.
+    rows = np.flatnonzero(mask.any(axis=1)).astype(np.int32)
+    left = mask.argmax(axis=1)[rows]
+    right = mask.shape[1]-1-mask[:, ::-1].argmax(axis=1)[rows]
+    ends = np.vstack((np.column_stack((left, rows)), np.column_stack((right, rows))))
+    return cv2.convexHull(ends.astype(np.float32)).reshape(-1, 2) + .5
 
-    def world(self, cell):
-        return tuple((np.asarray(cell)*self.pitch+self.origin) @ self.basis)
 
-    def contains(self, p):
-        x, y = p
-        return 0 <= x < self.mask.shape[1] and 0 <= y < self.mask.shape[0] and self.mask[y, x]
+def directions(grid, hull, heading_deg):
+    if heading_deg is not None:
+        yield math.radians(heading_deg)
+        return
+    # Raster axes, minimum-area rectangle, second moments of the actual
+    # component and the historical survey-bank estimate. Test both axes.
+    moments = cv2.moments(grid.paths.mask.view(np.uint8), binaryImage=True)
+    angles = [0., math.radians(cv2.minAreaRect(hull)[2]),
+              .5*math.atan2(2*moments['mu11'], moments['mu20']-moments['mu02'])]
+    if grid.track is not None:
+        angles.append(across_heading(grid.cells, grid.track[0], grid.res, grid.track))
+    seen = []
+    for angle in angles:
+        if any(abs(math.remainder(angle-old, math.pi/2)) < math.radians(.5) for old in seen):
+            continue
+        seen.append(angle)
+        yield angle
+        yield angle + math.pi/2
 
-    def visible(self, a, b):
-        # Supercover: include both side cells at a diagonal corner crossing.
-        if not self.contains(a) or not self.contains(b):
-            return False
-        dx, dy = b[0]-a[0], b[1]-a[1]
-        nx, ny = abs(dx), abs(dy)
-        sx, sy = int(np.sign(dx)), int(np.sign(dy))
-        x, y = a
-        ix = iy = 0
-        while ix < nx or iy < ny:
-            balance = (1+2*ix)*ny - (1+2*iy)*nx
-            if balance == 0 and not (self.mask[y,x+sx] and self.mask[y+sy,x]):
-                return False
-            if balance <= 0:
-                x += sx
-                ix += 1
-            if balance >= 0:
-                y += sy
-                iy += 1
-            if not self.mask[y,x]:
-                return False
-        return True
 
-    def connect(self, a, b):
-        if self.visible(a, b):
-            return [a, b]
-        if not self.contains(a) or not self.contains(b):
-            raise ValueError('entry lies outside navigable water')
-        frontier = [(math.dist(a,b), 0., a)]
-        costs, parents = {a: 0.}, {}
-        while frontier:
-            _, cost, p = heapq.heappop(frontier)
-            if p == b:
-                break
-            if cost > costs[p]:
+def scan_zones(paths, hull, spacing, yaw):
+    """Clip centred, equally spaced lines directly against the water mask.
+
+    Connectivity is independent of heading. Never rasterize an entire rotated
+    lake or use rotated pixels as evidence that a line is navigable.
+    """
+    basis = rotation(yaw)
+    limits = hull @ basis.T
+    padding = np.abs(basis).sum(axis=1)*.5
+    left, bottom = limits.min(axis=0)-padding
+    right, top = limits.max(axis=0)+padding
+    step = spacing/paths.res
+    count = max(1, math.floor((top-bottom)/step + .5))
+    start = (bottom+top-(count-1)*step)*.5
+    zones, previous = [], []
+    longest = 0.
+    for row in range(count):
+        y = start + row*step
+        a, b = np.array(((left, y), (right, y))) @ basis
+        spans = []
+        for lo, hi in paths.intervals(a, b):
+            length = (hi-lo)*(right-left)*paths.res
+            if length <= 1e-7:
                 continue
-            x, y = p
-            for dx, dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)):
-                q = x+dx, y+dy
-                if not self.contains(q) or (dx and dy and not (self.mask[y,x+dx] and self.mask[y+dy,x])):
-                    continue
-                step = cost+math.hypot(dx,dy)
-                if step < costs.get(q, math.inf):
-                    costs[q], parents[q] = step, p
-                    heapq.heappush(frontier,(step+math.dist(q,b),step,q))
-        else:
-            raise ValueError('no water connection between route segments')
-        path = [b]
-        while path[-1] != a:
-            path.append(parents[path[-1]])
-        path.reverse()
-        corners = [a]
-        anchor = 0
-        while anchor < len(path)-1:
-            end = anchor+1
-            while end+1 < len(path) and self.visible(path[anchor],path[end+1]):
-                end += 1
-            corners.append(path[end])
-            anchor = end
-        return corners
-
-
-def scan_zones(grid, stride):
-    # Continue a sweep cell while neighbouring rows overlap one-to-one.
-    zones = []
-    previous = []
-    occupied_rows = np.flatnonzero(grid.mask.any(axis=1))
-    width = int(occupied_rows[-1] - occupied_rows[0] + 1)
-    count = max(1, width // stride)
-    start = occupied_rows[0] + (width-1 - (count-1)*stride)//2
-    for y in range(occupied_rows[0], occupied_rows[-1]+1):
-        edges = np.diff(np.r_[False,grid.mask[y],False].astype(int))
-        spans = list(zip(np.flatnonzero(edges==1),np.flatnonzero(edges==-1)-1))
-        overlaps = [[idx for idx,(a,b,_) in enumerate(previous) if max(a,l)<=min(b,h)]
-                    for l,h in spans]
-        links = [idx for matches in overlaps for idx in matches]
+            trim = min(.35, length*.25)
+            x0 = left+lo*(right-left)+trim/paths.res
+            x1 = left+hi*(right-left)-trim/paths.res
+            spans.append((x0, x1, length-2*trim))
+            longest = max(longest, length-2*trim)
+        # A zone continues only through a one-to-one overlap. A split at an
+        # island starts new zones so the route needn't cross it on each row.
+        matches = [[i for i, (l, h, _) in enumerate(previous) if max(l, x0) <= min(h, x1)]
+                   for x0, x1, _ in spans]
+        links = [i for indices in matches for i in indices]
         current = []
-        for (l,h), matches in zip(spans,overlaps):
-            if len(matches)==1 and links.count(matches[0])==1:
-                zone = previous[matches[0]][2]
+        for (x0, x1, length), indices in zip(spans, matches):
+            if len(indices) == 1 and links.count(indices[0]) == 1:
+                zone = previous[indices[0]][2]
             else:
                 zone = len(zones)
                 zones.append([])
-            current.append((l,h,zone))
-            if h>l:
-                zones[zone].append(((int(l),int(y)),(int(h),int(y))))
+            current.append((x0, x1, zone))
+            ends = np.array(((x0, y), (x1, y))) @ basis
+            zones[zone].append((length, tuple(paths.world(p) for p in ends)))
         previous = current
-    # Centre the lanes in the pool. Bank notches can split a marginal row
-    # into tiny intervals; they are not useful work passes for coarse patrol.
-    sampled = [[(a,b) for a,b in zone if start <= a[1] < start + count*stride
-                and (a[1]-start) % stride == 0] for zone in zones]
-    candidates = [b[0]-a[0] for zone in sampled for a,b in zone]
-    if not candidates:
-        longest = max((line for zone in zones for line in zone),
-                      key=lambda line: line[1][0]-line[0][0], default=None)
-        if longest is None:
-            return []
-        sampled = [[longest]]
-        candidates = [longest[1][0]-longest[0][0]]
-    def turn_inset(span):
-        return min(round(.35/grid.pitch), span//4)
-
-    longest_span = max(candidates)
-    minimum = min(.45/grid.pitch, longest_span - 2*turn_inset(longest_span))
-    result = []
-    for zone in sampled:
-        lines = []
-        for (left,y),(right,_) in zone:
-            span = right-left
-            # Move only the turn points along each work pass. A short pass
-            # keeps at least half its length, even in a small pool.
-            trim = turn_inset(span)
-            if span - 2*trim < minimum:
-                continue
-            lines.append(((left+trim, y), (right-trim, y)))
-        if lines:
-            result.append(lines)
-    return result
+    minimum = min(.45, longest)
+    return [lines for zone in zones
+            if (lines := [line for length, line in zone if length >= minimum-1e-9])]
 
 
-def order_route(grid, zones, reference):
-    # Select a reachable end of each remaining zone; finish all its rows before changing zone.
+def order_route(paths, zones, reference):
+    """Finish each zone before moving to the nearest reachable end of another."""
     segments = []
     here = reference
     pending = list(zones)
     while pending:
         options = []
-        for i,zone in enumerate(pending):
-            for reverse in (False,True):
+        for i, zone in enumerate(pending):
+            for reverse in (False, True):
+                if reverse and len(zone) == 1:
+                    continue
                 line = zone[-1] if reverse else zone[0]
-                for flip,point in enumerate(line):
-                    options.append((math.dist(here,point),i,reverse,flip,point))
+                for flip, point in enumerate(line):
+                    options.append((math.dist(here, point), i, reverse, flip, point))
         best_length = math.inf
-        for bound,i,reverse,flip,point in sorted(options):
+        for bound, i, reverse, flip, point in sorted(options):
             if bound >= best_length:
                 break
-            path = grid.connect(here,point)
-            distance = sum(math.dist(a,b) for a,b in zip(path,path[1:]))
+            # The first reference only orients the fixed plan. Entry from the
+            # current boat position is computed when the lease is granted.
+            path = paths.connect(here, point) if segments else [here, point]
+            distance = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
             if distance < best_length:
-                best_length, choice = distance,(i,reverse,flip,path)
-        i,reverse,flip,arrival = choice
+                best_length, choice = distance, (i, reverse, flip, path)
+        i, reverse, flip, arrival = choice
         lines = pending.pop(i)
-        for j,line in enumerate(reversed(lines) if reverse else lines):
-            a,b = line[::-1] if (j+flip)%2 else line
+        for j, line in enumerate(reversed(lines) if reverse else lines):
+            a, b = line[::-1] if (j+flip)%2 else line
             if segments:
-                path = arrival if j==0 else grid.connect(here,a)
-                segments.extend(Leg(grid.world(p), grid.world(q), "transfer")
-                                for p,q in zip(path,path[1:]) if p!=q)
-            segments.append(Leg(grid.world(a), grid.world(b), "lane"))
+                path = arrival if j == 0 else paths.connect(here, a)
+                segments.extend(Leg(p, q, "transfer") for p, q in zip(path, path[1:]) if p != q)
+            segments.append(Leg(a, b, "lane"))
             here = b
     if not segments:
         raise ValueError('selected water area has no work line')

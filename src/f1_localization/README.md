@@ -15,13 +15,13 @@ ros2 launch f1_localization localization.launch.py \
   map:=/path/to/reference.pbstream start_rviz:=true
 ```
 
-按当前 `package.xml` 依赖，以上命令构建五个仓库包，包括 `f1_interfaces`、`f1_lidar_driver`、`f1_rtk_driver`、`f1_mapping_bringup` 和本包；雷达驱动是建图配置包的间接依赖。不依赖清洗包或 bridge。Cartographer、ROS 等系统依赖通过 rosdep 安装；定位入口不启动 PAVO2 驱动，仍需另行运行，默认输入 `/pavo2_scan`。
+本包构建依赖包括接口、雷达驱动、RTK 驱动、WT102 驱动和建图配置包。定位入口不会重复启动 PAVO2，默认输入 `/pavo2_scan`。
 
-`map:=` 接受 `.pbstream` 或配套 `.yaml` 路径。纯定位需要 `.pbstream`，定位范围计算还需要 YAML 和栅格图；请一起同步同名 `.pbstream`、`.yaml`、`.pgm`，不能只复制状态文件。支持现有 `load_state_filename:=` 兼容参数。
+`map:=` 接受主 `.pbstream` 或配套 `.yaml` 路径，也支持 `load_state_filename:=`。请一起同步同名 `.pbstream`、`.yaml`、`.pgm`。室外图还需全部 `.water.*` 文件。重载校验文件几何、地理原点和冻结状态内的配准变换。详见[两种水域的手动初始化与巡游](../../docs/WATER_MAPPING_AND_PATROL.md)。
 
 加载地图后，通过 App 或 RViz 的 `2D Pose Estimate` 给出船中心和船头朝向。定位管理器将初始位姿换算到活动轨迹的跟踪原点。雷达扫描与冻结地图匹配，任务从 `map → base_link` 取得船体位姿。
 
-默认启用 RTK 位置辅助。含地理参考的地图可用已保存的变换把 GGA 投影到地图坐标。没有地理参考的旧地图在人工初始化后，也可通过运动中的雷达和天线轨迹建立配准。接收机中断时雷达继续匹配。所有地图都需通过轨迹状态、TF 和扫描新鲜度、范围、位姿跳变及扫描与地图的重合检查，稳定后才发布 `LOCALIZATION_READY`。纯雷达对照可传 `use_rtk:=false`。[GNSS 输入和保存步骤](../f1_mapping_bringup/README.md#rtk-位置融合)
+新室内图自动使用雷达与 WT102，关闭 RTK。新室外图自动启用 WT102 和 RTK，仅融合 GGA 质量码 4 的位置。室外栅格显示沿用保存时的分辨率。旧图按启动参数工作，无地理参考时可在人工初始化后沿岸移动配准。清洗仍需通过轨迹、TF、扫描、范围、跳变、扫描与地图重合和稳定性检查。旧图纯雷达对照可传 `use_rtk:=false`。[GNSS 输入和保存步骤](../f1_mapping_bringup/README.md#rtk-位置融合)
 
 在有地理参考的湖区地图上，可执行下列命令，启动后在 App 或 RViz 给出船体中心与船首方向。
 
@@ -30,7 +30,7 @@ ros2 launch f1_localization localization.launch.py map:=/绝对路径/湖区.pbs
 ros2 topic echo /f1/survey/status
 ```
 
-在全无回波的位置也可从人工初始航向开始推算。恢复扫描后，管理器对照已保存的固定栅格检查重合度。仅有 RTK＋IMU 估计时，清洗任务的 `localization_ready` 为假。可在已知位置重新提交初始位姿，开始新的积分段。已另行启动串口驱动时加 `start_wt102_driver:=false`。
+室外在全无回波的位置也可从人工指定的船头方向开始推算。`localization_status` 的 `patrol_ready`、`patrol_state`、`patrol_reason` 独立表示巡游就绪度。先确认当前轨迹和位姿有效、稳定且处于水域空闲格，再要求有配准固定解与连续航向或可靠的雷达匹配。仅有 RTK + IMU 时，清洗 `ready` 和 `localization_ready` 仍为假。重连陀螺后如无岸线可重新发布初始位姿。已有独立串口驱动时加 `start_wt102_driver:=false`。
 
 
 可在加载前检查地理参考。第一行 `reference` 是参考轨迹首节点，第二行是原点经纬度及其地图变换。支持新地图的 `f1_gga_v2:` 和旧地图的 `f1_enu_v1:` 标记。
@@ -51,6 +51,7 @@ ros2 run f1_localization read_gnss_reference /path/to/reference.pbstream 0
 | `/pool_cleaning/localization_status` | `std_msgs/String`，JSON 定位状态及诊断 |
 | `/pool_cleaning/localization_ready` | `std_msgs/Bool`，定位就绪；保留 transient-local QoS |
 | `/map`、TF | 栅格地图和 `map → odom → base_link`，供任务与显示使用 |
+| `/f1/water_map` | 室外图的独立水域栅格，Transient Local，供显示与巡游使用 |
 
 为大 L 独立启动定位时加 `cleaning_prefix:=l_cleaning`，会将上表中四个 `/pool_cleaning/*` 接口重映射到 `/l_cleaning/*`；`/initialpose`、`/map` 和 TF 不变。这个参数仅控制接口映射，不决定定位算法或任务路线。
 

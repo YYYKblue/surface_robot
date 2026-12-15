@@ -9,6 +9,9 @@ void LakePose::Start(int id, Time now, bool seeded) {
   trajectory = id;
   started = now;
   registered = seeded_shore = false;
+  weak_ = false;
+  good_matches_ = 0;
+  match_time_.reset();
   scan_pose = Pose::Identity();
   scan_time.reset();
   fix_time_.reset();
@@ -19,10 +22,33 @@ void LakePose::Start(int id, Time now, bool seeded) {
 }
 
 void LakePose::Scan(Time time, const Pose& pose) {
+  weak_ = seeded_shore = false;
+  rates_.ObservePose(time, pose.translation().head<2>(), ct::GetYaw(pose));
   scan_time = anchor_time_ = time;
   scan_pose = pose;
   anchor_.reset();
   AnchorHeading();
+}
+
+void LakePose::WeakScan() {
+  weak_ = true;
+  good_matches_ = 0;
+}
+
+bool LakePose::Matched(Time time, const Pose& pose) {
+  // A disconnected shore can seed submaps from RTK, but it cannot reset
+  // the integrated yaw until actual matches agree on successive scans.
+  const auto prior = Estimate(time);
+  if (prior && ((prior->translation() - pose.translation()).head<2>().norm() > .75 ||
+      std::abs(std::remainder(ct::GetYaw(*prior) - ct::GetYaw(pose), 2*M_PI)) > .45)) {
+    WeakScan();
+    return false;
+  }
+  if (!match_time_ || time <= *match_time_ || time - *match_time_ > cc::FromSeconds(.25))
+    good_matches_ = 0;
+  match_time_ = time;
+  if (++good_matches_ >= 2 || (!weak_ && !registered)) Scan(time, pose);
+  return true;
 }
 
 void LakePose::AnchorHeading() {
@@ -39,8 +65,15 @@ void LakePose::Fix(Time time, Eigen::Vector2d xy, double max_age) {
   registered = true;
 }
 
+void LakePose::LoseFix(Time time) {
+  if (!fix_time_ || *fix_time_ <= time) {
+    fix_time_.reset();
+    prev_time_.reset();
+  }
+}
+
 bool LakePose::ScanFresh(Time time) const {
-  return scan_time && time >= *scan_time && time - *scan_time <= cc::FromSeconds(.35);
+  return !weak_ && scan_time && time >= *scan_time && time - *scan_time <= cc::FromSeconds(.15);
 }
 
 bool LakePose::NeedsPrior(Time time) const {
@@ -78,9 +111,15 @@ std::optional<LakePose::Pose> LakePose::Estimate(Time t) const {
   const auto integral = rates_.At(t);
   if (!integral || integral->segment != anchor_->segment) return std::nullopt;
   Eigen::Vector2d xy = xy_;
-  if (t < *fix_time_) {
-    const double fraction = cc::ToSeconds(t - *prev_time_) / cc::ToSeconds(*fix_time_ - *prev_time_);
-    xy = prev_xy_ + fraction * (xy_ - prev_xy_);
+  if (prev_time_) {
+    const double dt = cc::ToSeconds(*fix_time_ - *prev_time_);
+    const double ahead = cc::ToSeconds(t - *fix_time_);
+    if (ahead < 0.) {
+      xy += (ahead / dt) * (xy_ - prev_xy_);
+    } else if (dt >= .03 && dt <= max_age_ && (xy_ - prev_xy_).norm() <= 3. * dt) {
+      // Bounded constant-velocity prediction. Never extend fix freshness.
+      xy += (std::min(ahead, .2) / dt) * (xy_ - prev_xy_);
+    }
   }
   return ct::Embed3D(ct::Rigid2d(xy, ct::GetYaw(scan_pose) + integral->angle - anchor_->angle));
 }

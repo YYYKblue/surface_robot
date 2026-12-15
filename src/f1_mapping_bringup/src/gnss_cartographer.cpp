@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,8 @@
 #include "geometry_msgs/msg/point_stamped.hpp"
 #include "f1_interfaces/msg/wt102_sample.hpp"
 #include "lake_pose.h"
+#include "water_survey.h"
+#include "std_msgs/msg/header.hpp"
 #include "cartographer_ros/msg_conversion.h"
 #include "f1_interfaces/msg/survey_status.hpp"
 #include "tf2_ros/transform_broadcaster.h"
@@ -32,8 +35,24 @@ using Vector = Eigen::Vector2d;
 class SurveyBuilder : public cm::MapBuilder {
  public:
   SurveyBuilder(const cm::proto::MapBuilderOptions& options, f1_mapping::LakePose& lake,
-                rclcpp::Clock::SharedPtr clock)
-      : cm::MapBuilder(options), lake_(lake), clock_(std::move(clock)) {}
+                rclcpp::Clock::SharedPtr clock, f1_mapping::WaterSurvey* water)
+      : cm::MapBuilder(options), lake_(lake), clock_(std::move(clock)), water_(water) {}
+  bool SerializeStateToFile(bool unfinished, const std::string& filename) override {
+    if (!water_) return cm::MapBuilder::SerializeStateToFile(unfinished, filename);
+    // Publish the state last: a stopped gateway recovers only complete pairs.
+    const auto tmp = filename + ".pending.pbstream";
+    try {
+      if (std::filesystem::path(filename).extension() != ".pbstream" ||
+          !cm::MapBuilder::SerializeStateToFile(unfinished, tmp)) return false;
+      water_->Save(tmp, filename);
+      std::filesystem::rename(tmp, filename);
+      return true;
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Cannot save water map: " << e.what();
+      std::remove(tmp.c_str());
+      return false;
+    }
+  }
   int AddTrajectoryBuilder(const std::set<SensorId>& sensors,
                            const cm::proto::TrajectoryBuilderOptions& options,
                            LocalSlamResultCallback callback) override {
@@ -48,14 +67,21 @@ class SurveyBuilder : public cm::MapBuilder {
  private:
   f1_mapping::LakePose& lake_;
   rclcpp::Clock::SharedPtr clock_;
+  f1_mapping::WaterSurvey* water_;
 };
 
 class PositionInput {
  public:
   PositionInput(cm::MapBuilderInterface& builder, tf2_ros::Buffer& tf,
-                double rate, double baseline, double tolerance)
-      : builder_(builder), tf_(tf), max_gap_(1./rate + .5),
+                double rate, double baseline, double tolerance, double max_age)
+      : builder_(builder), tf_(tf), period_(1./rate), max_age_(max_age),
         baseline_(baseline), tolerance_(tolerance) {}
+
+  void lose(cc::Time time) {
+    if (lost_ && time <= *lost_) return;
+    lost_ = time;
+    if (auto* lake = f1_mapping::lake_pose) lake->LoseFix(time);
+  }
 
   void receive(const Point& msg, const rclcpp::Time& now) {
     const rclcpp::Time stamp(msg.header.stamp);
@@ -66,6 +92,7 @@ class PositionInput {
         !xy.allFinite() || xy.cwiseAbs().maxCoeff() > 1e6 || age < -.1 || age > .5) return;
     auto* graph = static_cast<cm::PoseGraph*>(builder_.pose_graph());
     const auto time = cartographer_ros::FromRos(stamp);
+    if (lost_ && time <= *lost_) return;
     auto states = graph->GetTrajectoryStates();
     // A manually seeded trajectory can cross open water before its first scan
     // node is inserted into the pose graph.
@@ -102,9 +129,15 @@ class PositionInput {
             map_from_fix = *it->second.fixed_frame_origin_in_map;
         }
         const auto local_from_fix = graph->GetLocalToGlobalTransform(id).inverse() * map_from_fix;
-        lake->Fix(time, (local_from_fix * Eigen::Vector3d(xy.x(), xy.y(), 0.)).head<2>(), max_gap_);
+        lake->map_from_enu = ct::Project2D(map_from_fix);
+        lake->local_from_enu = ct::Project2D(local_from_fix);
+        lake->Fix(time, lake->local_from_enu * xy, max_age_);
       }
-      if (last_ && cc::ToSeconds(time - *last_) > max_gap_)
+      // The pose stream consumes every fix, independently of graph cost.
+      const bool gap = last_ && ((lost_ && *lost_ > *last_) ||
+          cc::ToSeconds(time - *last_) > period_ + max_age_);
+      if (last_ && !gap && cc::ToSeconds(time - *last_) < period_) return;
+      if (gap)
         graph->AddFixedFramePoseData(id, {*last_ + cc::Duration(1), absl::nullopt});
       graph->AddFixedFramePoseData(id, {time, ct::Rigid3d::Translation({xy.x(), xy.y(), 0.})});
       last_ = time;
@@ -176,10 +209,10 @@ class PositionInput {
 
   cm::MapBuilderInterface& builder_;
   tf2_ros::Buffer& tf_;
-  double max_gap_, baseline_, tolerance_;
+  double period_, max_age_, baseline_, tolerance_;
   int trajectory_ = -1;
   std::string frame_;
-  absl::optional<cc::Time> last_;
+  absl::optional<cc::Time> last_, lost_;
   std::deque<std::pair<Vector, Vector>> pairs_;
   bool aligned_ = false;
   ct::Rigid3d map_from_enu_ = ct::Rigid3d::Identity();
@@ -197,9 +230,10 @@ int main(int argc, char** argv) {
   auto [options, trajectory] = cartographer_ros::LoadOptions(directory, basename);
   const double weight = ros->declare_parameter("gnss_translation_weight", .5);
   const double rate = ros->declare_parameter("gnss_constraint_rate_hz", 2.);
+  const double max_age = ros->declare_parameter("gnss_position_max_age_sec", .5);
   const double spread = ros->declare_parameter("gnss_alignment_rms_spread_m", 1.);
   const double tolerance = ros->declare_parameter("gnss_alignment_max_error_m", .45);
-  for (double v : {weight, rate, spread, tolerance})
+  for (double v : {weight, rate, spread, tolerance, max_age})
     if (!std::isfinite(v) || v <= 0.) throw std::invalid_argument("Invalid GNSS position configuration");
   const bool use_gnss = ros->declare_parameter("use_rtk", true);
   const bool use_heading = ros->declare_parameter("use_wt102_heading", false);
@@ -221,9 +255,14 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("WT102 prediction requires a planar trajectory");
     }
     const double bias = ros->declare_parameter("wt102_bias_rad_s", 0.);
+    heading.stationary_calibration = ros->declare_parameter("wt102_stationary_calibration", true);
     if (!std::isfinite(bias)) throw std::invalid_argument("Invalid WT102 Z bias");
     f1_mapping::wt102_heading = &heading;
-    heading_sub = ros->create_subscription<Sample>("/f1/wt102/sample", rclcpp::SensorDataQoS().keep_last(100),
+    // Serial acquisition runs in a separate process. A large snapshot may
+    // delay this executor while timestamped gyro samples continue at 200 Hz
+    // plus 200 Hz relative yaw. Preserve up to five seconds for integration.
+    // HeadingTime separately checks freshness before publishing a pose.
+    heading_sub = ros->create_subscription<Sample>("/f1/wt102/sample", rclcpp::SensorDataQoS().keep_last(2048),
         [&heading, &lake, bias, ros](Sample::ConstSharedPtr sample) {
           if (sample->kind != Sample::YAW_RATE || sample->header.frame_id != "wt102_link") return;
           const auto& header_stamp = sample->header.stamp;
@@ -231,24 +270,29 @@ int main(int argc, char** argv) {
               (header_stamp.sec == 0 && header_stamp.nanosec == 0)) return;
           const rclcpp::Time stamp(header_stamp);
           const auto age = (ros->now() - stamp).seconds();
-          if (age < -.1 || age > .2) return;
+          if (age < -.1 || age > 5.) return;
           heading.Add(cartographer_ros::FromRos(stamp), sample->stream_id, sample->value - bias);
           lake.AnchorHeading();
         });
   }
   const bool survey = use_gnss && use_heading;
+  auto buffer = std::make_shared<tf2_ros::Buffer>(ros->get_clock(), tf2::durationFromSec(10.), ros);
+  tf2_ros::TransformListener listener(*buffer);
+  std::unique_ptr<f1_mapping::WaterSurvey> water;
+  if (ros->declare_parameter("outdoor_mapping", false)) {
+    if (!survey || !state.empty()) throw std::invalid_argument("Outdoor mapping requires RTK and WT102");
+    water = std::make_unique<f1_mapping::WaterSurvey>(*ros, lake, *buffer);
+  }
   std::unique_ptr<cm::MapBuilderInterface> builder;
   if (survey) {
     options.publish_to_tf = false;
     f1_mapping::lake_pose = &lake;
-    builder = std::make_unique<SurveyBuilder>(options.map_builder_options, lake, ros->get_clock());
+    builder = std::make_unique<SurveyBuilder>(options.map_builder_options, lake, ros->get_clock(), water.get());
   } else {
     builder = cm::CreateMapBuilder(options.map_builder_options);
   }
   auto* graph = builder->pose_graph();
-  auto buffer = std::make_shared<tf2_ros::Buffer>(ros->get_clock(), tf2::durationFromSec(10.), ros);
-  tf2_ros::TransformListener listener(*buffer);
-  PositionInput input(*builder, *buffer, rate, spread, tolerance);
+  PositionInput input(*builder, *buffer, rate, spread, tolerance, max_age);
   cartographer_ros::Node slam(options, std::move(builder), buffer, ros, false);
   if (!state.empty()) slam.LoadState(state, true);
   if (start) slam.StartTrajectoryWithDefaultTopics(trajectory);
@@ -256,6 +300,15 @@ int main(int argc, char** argv) {
   // of a missing transform at the measurement time.
   std::deque<Point::ConstSharedPtr> pending;
   rclcpp::Subscription<Point>::SharedPtr sub;
+  using Header = std_msgs::msg::Header;
+  rclcpp::Subscription<Header>::SharedPtr loss;
+  if (use_gnss) loss = ros->create_subscription<Header>("/f1/rtk/position_lost", 10,
+      [&](Header::ConstSharedPtr header) {
+        const rclcpp::Time stamp(header->stamp);
+        const double age = (ros->now() - stamp).seconds();
+        if (header->frame_id == "gnss_ant1" && age >= -.1 && age <= .5)
+          input.lose(cartographer_ros::FromRos(stamp));
+      });
   if (use_gnss) sub = ros->create_subscription<Point>("/f1/rtk/position_constraint", 10,
       [&pending](Point::ConstSharedPtr msg) {
         pending.push_back(msg);
@@ -288,17 +341,28 @@ int main(int argc, char** argv) {
     msg.trajectory_id = lake.trajectory;
     msg.registered = lake.registered;
     msg.position_fresh = lake.PositionFresh(now);
-    const auto gyro = lake.HeadingTime(now);
+    msg.gyro_calibrated = heading.residual_bias().has_value();
+    msg.water_updating = water && water->Updating(stamp);
+    msg.water_observations = water ? water->Observations() : 0;
+    msg.water_capacity_exceeded = water && water->CapacityExceeded();
+    const bool matched = lake.ScanFresh(now);
+    auto gyro = lake.HeadingTime(now);
+    // Accept a last beam a few milliseconds ahead of the latest rate only
+    // within the history's bounded hold. Avoid flipping sources every scan.
+    if (matched && gyro && lake.HeadingValid(*lake.scan_time))
+      gyro = std::max(*gyro, *lake.scan_time);
     msg.heading_valid = gyro && lake.HeadingValid(*gyro);
     auto pose_time = now;
     std::optional<ct::Rigid3d> pose;
-    if (lake.ScanFresh(now)) {
+    // Keep the same absolute position source on both sides of the shoreline.
+    // Matched scans anchor the heading, and can carry the pose if RTK drops.
+    if (gyro && msg.position_fresh && (pose = lake.Estimate(*gyro))) {
+      pose_time = *gyro;
+      msg.source = matched ? "lidar" : "gnss_imu";
+    } else if (matched) {
       pose = lake.scan_pose;
       pose_time = *lake.scan_time;
-      msg.source = lake.seeded_shore ? "new_shore" : "lidar";
-    } else if (gyro && msg.position_fresh && (pose = lake.Estimate(*gyro))) {
-      pose_time = *gyro;
-      msg.source = "gnss_imu";
+      msg.source = "lidar";
     } else {
       msg.source = "unavailable";
     }

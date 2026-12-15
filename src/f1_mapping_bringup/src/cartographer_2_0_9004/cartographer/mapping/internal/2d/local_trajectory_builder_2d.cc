@@ -18,6 +18,7 @@
 
 #include "lake_pose.h"
 
+#include <bitset>
 #include <limits>
 #include <memory>
 
@@ -216,12 +217,13 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
     const sensor::RangeData& gravity_aligned_range_data,
     const transform::Rigid3d& gravity_alignment,
     const absl::optional<common::Duration>& sensor_duration) {
+  auto* lake = f1_mapping::lake_pose;
   if (gravity_aligned_range_data.returns.empty()) {
+    if (lake) lake->WeakScan();
     LOG(WARNING) << "Dropped empty horizontal range data.";
     return nullptr;
   }
 
-  auto* lake = f1_mapping::lake_pose;
   const bool crossing = lake && lake->NeedsPrior(time);
   const bool missing_prior = crossing && !lake->Estimate(time);
 
@@ -234,6 +236,21 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   const sensor::PointCloud& filtered_gravity_aligned_point_cloud =
       sensor::AdaptiveVoxelFilter(gravity_aligned_range_data.returns,
                                   options_.adaptive_voxel_filter_options());
+  if (lake) {
+    // Isolated buoys or a small cluster of glints can constrain range, but
+    // cannot independently observe the planar pose. Water mapping receives
+    // these beams through its own channel, even when this match is dropped.
+    std::bitset<12> sectors;
+    for (const auto& hit : filtered_gravity_aligned_point_cloud) {
+      const auto d = hit.position - gravity_aligned_range_data.origin;
+      const int bin = static_cast<int>((std::atan2(d.y(), d.x()) + M_PI) * 6. / M_PI);
+      sectors.set(bin % 12);
+    }
+    if (filtered_gravity_aligned_point_cloud.size() < 12 || sectors.count() < 3) {
+      lake->WeakScan();
+      return nullptr;
+    }
+  }
   if (filtered_gravity_aligned_point_cloud.empty()) {
     return nullptr;
   }
@@ -243,7 +260,7 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
   // first real returns at the measured prior, then match subsequent scans.
   bool has_support = true;
   bool matched_shore = false;
-  const auto submaps = lake && (crossing || lake->seeded_shore) ? active_submaps_.submaps()
+  const auto submaps = lake && lake->registered ? active_submaps_.submaps()
       : std::vector<std::shared_ptr<const Submap2D>>{};
   if (!submaps.empty()) {
     const auto& grid = *submaps.front()->grid();
@@ -260,25 +277,36 @@ LocalTrajectoryBuilder2D::AddAccumulatedRangeData(
       if (near_wall) ++occupied;
     }
     matched_shore = occupied >= std::max<size_t>(12, filtered_gravity_aligned_point_cloud.size() / 2);
-    has_support = occupied >= std::max<size_t>(3, filtered_gravity_aligned_point_cloud.size() / 10);
+    has_support = occupied >= std::max<size_t>(12, filtered_gravity_aligned_point_cloud.size() / 4);
   }
   // Without a complete lake pose, only reacquire at a locally recognizable
   // shore. Never create a new shoreline from an unanchored heading.
-  if (missing_prior && !matched_shore) return nullptr;
+  if ((missing_prior && !matched_shore) || (!crossing && !has_support)) {
+    lake->WeakScan();
+    return nullptr;
+  }
   std::unique_ptr<transform::Rigid2d> pose_estimate_2d = has_support
       ? ScanMatch(time, pose_prediction, filtered_gravity_aligned_point_cloud)
       : absl::make_unique<transform::Rigid2d>(pose_prediction);
   if (pose_estimate_2d == nullptr) {
+    if (lake) lake->WeakScan();
     LOG(WARNING) << "Scan matching failed.";
     return nullptr;
   }
   const transform::Rigid3d pose_estimate =
       transform::Embed3D(*pose_estimate_2d) * gravity_alignment;
-  extrapolator_->AddPose(time, pose_estimate);
   if (lake) {
-    lake->seeded_shore = !has_support || (crossing && submaps.empty());
-    lake->Scan(time, pose_estimate);
+    if (!has_support || (crossing && submaps.empty())) {
+      lake->WeakScan();
+      lake->seeded_shore = true;
+    } else if (!lake->Matched(time, pose_estimate)) {
+      return nullptr;
+    }
+  } else if (f1_mapping::wt102_heading) {
+    f1_mapping::wt102_heading->ObservePose(time, pose_estimate.translation().head<2>(),
+                                          transform::GetYaw(pose_estimate));
   }
+  extrapolator_->AddPose(time, pose_estimate);
 
   sensor::RangeData range_data_in_local =
       TransformRangeData(gravity_aligned_range_data,

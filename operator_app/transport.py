@@ -445,7 +445,7 @@ class SocketWorker(QThread):
         self._receive({"type": "hello", "client_id": "mock", "session_id": "mock-stream",
                        "drive_output": dict(drive_output), "capabilities": ["task_selection", "initial_pose",
                        "start_conditions", "task_stop", "task_resume", "task_tracks", "mapping", "map_catalog", "map_delete", "map_unload", "on_demand_tasks",
-                       "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "continuous_drive_percent_v1"]})
+                       "water_map_v1", "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "continuous_drive_percent_v1"]})
         control = dict(state="READY", connected=True, source="NANO", motion_authorized=False,
             connection_id="mock-serial", epoch=1, armed=True,
             allow_fifth_thruster=True, firmware_protocol_version=3, firmware_protocol_compatible=True,
@@ -461,6 +461,19 @@ class SocketWorker(QThread):
                        scan_fresh=True, pose_fresh=True, map_available=True, busy=False, message="模拟模式，不连接硬件",
                        maps_directory="模拟工作空间/maps", last_saved=None)
         catalog = [dict(name="模拟地图", valid=True, saved_at="模拟数据", reason="")]
+
+        def mock_raster(entry):
+            if entry.get("water_mode") != "outdoor":
+                return dict(mock_map)
+            return dict(mock_map, resolution=entry.get("water_resolution_m") or .20, water_mode="outdoor",
+                        data=[10 if 10 < x < 150 and 5 < y < 95 else 0
+                              for y in range(100) for x in range(160)])
+
+        def reset_map():
+            runtime.update(mode="idle", phase="IDLE", current_map="", session_id=uuid.uuid4().hex,
+                           water_mode="legacy", no_echo_radius_m=None, water_resolution_m=None, survey={})
+            self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
+
         enabled_tasks = set()
         initialized = None
         active = None
@@ -484,15 +497,16 @@ class SocketWorker(QThread):
                                         segments=[], point_count=0, truncated=False)
         def mock_patrol(spacing):
             t = tasks["area_patrol"]
-            rows = max(1, math.floor(2.0 / spacing))
-            y0 = (2.0 - (rows-1)*spacing) / 2
+            scale = (runtime.get("water_resolution_m") or .20)/.02 if runtime.get("water_mode") == "outdoor" else 1
+            rows = max(1, math.floor(2.0 * scale / spacing))
+            y0 = (2.0 * scale - (rows-1)*spacing) / 2
             points = []
             for row in range(rows):
                 y = y0 + row*spacing
                 xs = (.35, 2.85) if row % 2 == 0 else (2.85, .35)
-                points.extend([[x, y] for x in xs])
+                points.extend([[x * scale, y] for x in xs])
             plan_id = uuid.uuid4().hex
-            t.update(lane_spacing_m=spacing, lane_count=rows, lanes_done=0, reachable_m2=6.4,
+            t.update(lane_spacing_m=spacing, lane_count=rows, lanes_done=0, reachable_m2=6.4 * scale**2,
                      preview_lane_count=rows, skipped_m2=0., area_coverage=0., plan_id=plan_id,
                      completion_scope="area_patrol")
             t["actual_track"]["patrol_plan"] = dict(frame_id="map", map_id="mock-map",
@@ -528,7 +542,8 @@ class SocketWorker(QThread):
                         message = "定位服务已就绪，请设置初始位姿"
                     elif action == "enable_task":
                         kind = packet.get("task_type")
-                        if ready and packet.get("session_id") == runtime["session_id"] and kind in tasks:
+                        if (ready and packet.get("session_id") == runtime["session_id"] and kind in tasks
+                                and (kind == "area_patrol" or runtime.get("water_mode") != "outdoor")):
                             enabled_tasks.add(kind)
                             message = "所选功能已启用，请检查启动条件"
                         else:
@@ -536,21 +551,28 @@ class SocketWorker(QThread):
                     elif action == "unload" and runtime["mode"] != "mapping":
                         enabled_tasks.clear()
                         initialized, ready = None, False
-                        runtime.update(mode="idle", phase="IDLE", current_map="", session_id=uuid.uuid4().hex)
-                        self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
+                        reset_map()
                     elif action == "delete" and packet.get("confirm") and packet["name"] != runtime.get("current_map"):
                         catalog[:] = [e for e in catalog if e["name"] != packet["name"]]
                         fields["deleted"] = dict(name=packet["name"])
                         runtime["last_saved"] = None
                         message = "地图已删除：" + packet["name"]
                     elif action == "preview":
-                        fields.update(preview=mock_map, name=packet["name"])
+                        entry = next((e for e in catalog if e["name"] == packet["name"]), {})
+                        fields.update(preview=mock_raster(entry), name=packet["name"])
                     elif action == "start" and runtime["mode"] != "mapping":
                         enabled_tasks.clear()
                         initialized, ready = None, False
-                        runtime.update(mode="mapping", phase="MAPPING", session_id=uuid.uuid4().hex, current_map="")
+                        outdoor = packet.get("water_mode") == "outdoor"
+                        runtime.update(mode="mapping", phase="MAPPING", session_id=uuid.uuid4().hex, current_map="",
+                                       water_mode=packet.get("water_mode", "legacy"),
+                                       no_echo_radius_m=packet.get("no_echo_radius_m"),
+                                       water_resolution_m=packet.get("water_resolution_m"),
+                                       survey=dict(registered=True, heading_valid=True, source="gnss_imu",
+                                                   position_fresh=True, gyro_calibrated=True, water_updating=True,
+                                                   water_observations=12) if outdoor else {})
                         mock_map["revision"] += 1
-                        self._receive(dict(type="map", map=dict(mock_map), runtime_session_id=runtime["session_id"]))
+                        self._receive(dict(type="map", map=mock_raster(runtime), runtime_session_id=runtime["session_id"]))
                     elif action in ("save", "save_end") and runtime["mode"] == "mapping":
                         from datetime import datetime
                         base = packet.get("name", "").strip() or datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -558,26 +580,33 @@ class SocketWorker(QThread):
                         while any(entry["name"] == name for entry in catalog):
                             index += 1
                             name = f"{base}_{index:02d}"
-                        catalog.insert(0, dict(name=name, valid=True, saved_at="模拟数据", reason=""))
-                        saved = dict(name=name, paths=[f"模拟工作空间/maps/{name}{s}" for s in (".pbstream", ".pgm", ".yaml")])
+                        catalog.insert(0, dict(name=name, valid=True, saved_at="模拟数据", reason="",
+                                               water_resolution_m=runtime["water_resolution_m"],
+                                               water_mode=runtime["water_mode"], no_echo_radius_m=runtime["no_echo_radius_m"]))
+                        suffixes = [".pbstream", ".pgm", ".yaml"]
+                        if runtime["water_mode"] == "outdoor":
+                            suffixes.extend([".water.yaml", ".water.pgm", ".water.meta.json"])
+                        saved = dict(name=name, paths=[f"模拟工作空间/maps/{name}{s}" for s in suffixes])
                         fields["saved"] = saved
                         runtime["last_saved"] = saved
                         if action == "save_end":
-                            runtime.update(mode="idle", phase="IDLE")
-                            self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
+                            reset_map()
                     elif action == "discard" and runtime["mode"] == "mapping" and packet.get("confirm"):
-                        runtime.update(mode="idle", phase="IDLE")
-                        self._receive(dict(type="map", map=None, runtime_session_id=runtime["session_id"]))
+                        reset_map()
                     elif action == "load" and runtime["mode"] != "mapping":
                         enabled_tasks.clear()
                         initialized, ready = None, False
-                        runtime.update(mode="map", phase="MAP_LOADED", current_map=packet["name"], session_id=uuid.uuid4().hex)
+                        entry = next((e for e in catalog if e["name"] == packet["name"]), {})
+                        runtime.update(mode="map", phase="MAP_LOADED", current_map=packet["name"],
+                                       session_id=uuid.uuid4().hex, water_mode=entry.get("water_mode", "legacy"),
+                                       water_resolution_m=entry.get("water_resolution_m"),
+                                       no_echo_radius_m=entry.get("no_echo_radius_m"), survey={})
                         mock_map["revision"] += 1
-                        self._receive(dict(type="map", map=dict(mock_map), runtime_session_id=runtime["session_id"]))
+                        self._receive(dict(type="map", map=mock_raster(entry), runtime_session_id=runtime["session_id"]))
                         for task in tasks.values():
                             task.update(phase="IDLE", run_id="", cleaning_speed=0, forward_boost_percent=0, forward_boost_enabled=False)
                             task["actual_track"].update(run_id="", segments=[], point_count=0)
-                        mock_patrol(.8)
+                        mock_patrol(4. if entry.get("water_mode") == "outdoor" else .8)
                     else:
                         success, message = False, "当前模式不支持此操作"
                 elif op == "initial_pose" and not occupied and runtime["mode"] == "localization":
@@ -657,7 +686,8 @@ class SocketWorker(QThread):
                     a, b, fraction = points[idx], points[idx+1], progress-idx
                     # Coverage here is a display fixture based on completed work passes.
                     done = sum(end <= progress for end in patrol_lane_ends)
-                    t.update(lanes_done=done, area_coverage=min(1., done*2.5*t["lane_spacing_m"]/6.4))
+                    t.update(lanes_done=done, area_coverage=min(1., done*abs(points[-1][0]-points[-2][0])
+                                                              * t["lane_spacing_m"]/t["reachable_m2"]))
                 elif elapsed < 3:
                     a, b, fraction = [start_pose["x"], start_pose["y"]], segments[0]["points"][0], elapsed/3
                 else:
@@ -682,8 +712,10 @@ class SocketWorker(QThread):
                 elif active != "area_patrol" and now-started > 3:
                     tasks[active]["phase"] = "FOLLOW"
             occupied = active or next((k for k, t in tasks.items() if t["phase"] == "PAUSED"), None)
+            outdoor = runtime.get("water_mode") == "outdoor"
             for task in tasks.values():
-                task.update(can_resume=task["phase"] == "PAUSED" and ready, resume_blockers=[])
+                task_ready = ready and (not outdoor or task["task_type"] == "area_patrol")
+                task.update(can_resume=task["phase"] == "PAUSED" and task_ready, resume_blockers=[])
                 editable = task["phase"] in ("IDLE", "CANCELLED", "STOPPED", "COMPLETE")
                 boost_active = (task["forward_boost_enabled"] and task["phase"] == "FOLLOW"
                                 and not task.get("forward_boost_cutoff_reached", False))
@@ -697,15 +729,15 @@ class SocketWorker(QThread):
                 if task["task_type"] == "area_patrol":
                     task.update(can_set_lane_spacing=editable and occupied is None, can_set_cleaning_speed=False)
                 blockers = []
-                if not ready:
+                if not task_ready:
                     blockers.append(dict(code="localization", message="等待定位稳定"))
                 if occupied:
                     blockers.append(dict(code="phase", message="任务尚未结束，请继续或取消"))
                 if task["task_type"] not in enabled_tasks:
                     blockers.append(dict(code="feature", message="请先启用所选功能"))
                 task.update(fresh=task["task_type"] in enabled_tasks, can_start=not blockers, start_blockers=blockers,
-                            wall_fresh=ready, wall_valid=ready,
-                            center_wall_distance_m=.35 if ready else None)
+                            wall_fresh=ready and not outdoor, wall_valid=ready and not outdoor,
+                            center_wall_distance_m=.35 if ready and not outdoor else None)
             if now - last_tracks >= .5:
                 last_tracks = now
                 self._receive(dict(type="tracks", session_id="mock-stream", tasks=
@@ -719,13 +751,17 @@ class SocketWorker(QThread):
                     "chlorine": dict(status="ok", value=.65),
                     "turbidity": dict(status="ok", value=3.25, temperature_c=21.9)},
                 pose=pose if runtime["mode"] == "mapping" or initialized is not None else None,
-                runtime=dict(runtime, available_tasks=list(tasks) if ready else [], task_kinds=sorted(enabled_tasks)), tasks=json.loads(json.dumps({k: {field: value for field, value in t.items()
+                runtime=dict(runtime, scan_fresh=not outdoor or runtime["mode"] == "map",
+                             available_tasks=(["area_patrol"] if outdoor else list(tasks)) if ready else [],
+                             task_kinds=sorted(enabled_tasks)), tasks=json.loads(json.dumps({k: {field: value for field, value in t.items()
                     if field != "actual_track"} for k, t in tasks.items()})) if runtime["mode"] == "localization" else {}, task_busy=bool(occupied),
                 operation_pending=False, active_tasks=[occupied] if occupied else [], active_client="mock",
                 can_set_initial_pose=occupied is None and runtime["mode"] == "localization",
-                localization=dict(fresh=True, ready=ready, initial_pose_received=initialized is not None,
-                    state="LOCALIZATION_READY" if ready else "LOCALIZATION_CHECK", map_id="mock-map",
-                    pose_fresh=ready, scan_fresh=True, map_available=True, stable_sec=1.,
+                localization=dict(fresh=True, ready=ready and not outdoor, patrol_ready=ready,
+                    initial_pose_received=initialized is not None, outdoor=outdoor,
+                    pose_source="gnss_imu" if outdoor and ready else "unavailable" if outdoor else "lidar",
+                    state="LOCALIZATION_READY" if ready and not outdoor else "LOCALIZATION_CHECK", map_id="mock-map",
+                    pose_fresh=ready, scan_fresh=not outdoor, map_available=True, stable_sec=1.,
                     stable_elapsed_sec=0. if initialized is None else now-initialized)))
 
     @staticmethod

@@ -26,7 +26,7 @@
 
 ## Windows App 建图（新增）
 
-完成一次性部署后，可在 Windows App 的“建图与选图”页执行开始建图、命名保存、保存并结束、地图预览和加载。Nano 网关复用独立的 `pavo2-scan.service` 和 `f1-rtk.service`。App 默认启用 GNSS 辅助，本文以下独立终端流程使用 `use_rtk:=false` 做纯雷达对照。
+在 Windows App 的“建图与选图”页选择室内封闭水域或室外开阔水域。室外先在岸边静置校准，再沿岸移动配准，确认固定解和连续航向后进入湖心。Nano 网关复用独立的 `pavo2-scan.service` 和 `f1-rtk.service`。室内不使用 RTK。详见[水域建图与巡游操作](docs/WATER_MAPPING_AND_PATROL.md)。以下终端流程使用 `use_rtk:=false` 做纯雷达对照。
 
 地图自动写入 Nano 工作空间 `maps/`。空名称使用时间戳，重名时追加序号。加载地图后，在 App 或 RViz 设置船中心和船头方向。[App 操作](operator_app/README.md#建图与选图) · [开机服务](DEPLOY_NANO.md#app-建图选图与开机服务)
 

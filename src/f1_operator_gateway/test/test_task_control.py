@@ -553,3 +553,22 @@ def test_manual_handoff_with_fifth_thruster_locked_only_for_patrol():
     for kind in ("area_patrol", "rectangle", "l"):
         g.status(kind, can_start=False, start_blockers=[dict(code="bridge", message="bridge is not READY")])
         assert g._task_view(kind)["can_start"] == (kind == "area_patrol")
+
+
+def test_only_patrol_accepts_a_fresh_open_water_localization():
+    g = Gateway()
+    g.status("area_patrol")
+    g.localization.update(ready=False, state="LOCALIZATION_CHECK", patrol_ready=True,
+                          patrol_state="LOCALIZATION_READY", outdoor=True, pose_source="gnss_imu")
+    assert g._task_view("area_patrol")["can_start"]
+    assert not g._task_view("l")["can_start"]
+    assert not g._task_view("rectangle")["can_start"]
+    g.initial_pose_stamp = 123
+    assert not g._task_view("area_patrol")["can_start"]
+    g.initial_pose_stamp = None
+    g.localization_received -= 1.
+    assert not g._task_view("area_patrol")["can_start"]
+    g.localization_received = time.monotonic()
+    g.localization.update(ready=True, state="LOCALIZATION_READY", patrol_ready=False)
+    assert not g._task_view("area_patrol")["can_start"]
+    assert g._task_view("rectangle")["can_start"]

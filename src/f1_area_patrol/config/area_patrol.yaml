@@ -6,6 +6,13 @@ area_patrol:
     slowdown_m: 0.35
     turn_enter_deg: 20.0
     turn_exit_deg: 10.0
+    # Used for maps with a validated .water.yaml layer.
+    outdoor_lane_spacing_m: 4.0
+    outdoor_arrival_m: 0.8
+    outdoor_lookahead_m: 1.5
+    outdoor_slowdown_m: 1.5
+    outdoor_turn_enter_deg: 25.0
+    outdoor_turn_exit_deg: 12.0
     drive_percent: 18
     slow_percent: 14
     turn_percent: 15

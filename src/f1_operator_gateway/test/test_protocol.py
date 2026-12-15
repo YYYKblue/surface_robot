@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 
@@ -125,3 +126,20 @@ def test_cleaning_speed_rejects_invalid_value(value):
 def test_cleaning_speed_requires_request_identity():
     with pytest.raises(ValueError, match='request_id'):
         decode(json.dumps(dict(op='task', action='set_cleaning_speed', value=50)))
+
+
+def test_start_modes_defaults_and_outdoor_ranges():
+    packet = dict(op="mapping", action="start", request_id="start")
+    assert decode(json.dumps(packet)) == packet
+    assert decode(json.dumps(dict(packet, water_mode="indoor"))) == dict(packet, water_mode="indoor")
+    outside = dict(packet, water_mode="outdoor")
+    assert decode(json.dumps(outside)) == dict(outside, no_echo_radius_m=3.)
+    custom = dict(outside, no_echo_radius_m=5., water_resolution_m=.2)
+    assert decode(json.dumps(custom)) == custom
+    for bad in (dict(no_echo_radius_m=3., water_mode="indoor"), dict(water_mode="legacy"),
+                dict(water_mode="indoor", water_resolution_m=.2),
+                dict(no_echo_radius_m=0.), dict(no_echo_radius_m=30.1), dict(no_echo_radius_m=True),
+                dict(no_echo_radius_m=math.inf), dict(water_resolution_m=.51),
+                dict(water_resolution_m=.5, no_echo_radius_m=.1)):
+        with pytest.raises(ValueError):
+            decode(json.dumps(dict(outside, **bad)))

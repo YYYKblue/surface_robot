@@ -79,4 +79,49 @@ TEST(Wt102, LongSegmentHasConstantHistoryAndDoesNotBridgeReconnect) {
   lake.Start(1, at(1800030), true);
   EXPECT_FALSE(lake.Estimate(at(1800030)));
 }
+
+TEST(Wt102, EstimateBiasWithStationaryMatchesAndForgetItOnReconnect) {
+  f1_mapping::HeadingHistory h;
+  h.stationary_calibration = true;
+  for (int t = 0; t <= 2000; t += 10) {
+    h.Add(at(t), 1, .005);
+    if (t % 50 == 0) h.ObservePose(at(t), {t*.0002, 0.}, 0.);
+  }
+  EXPECT_FALSE(h.residual_bias());
+  for (int t = 2010; t <= 4000; t += 10) {
+    h.Add(at(t), 1, .005);
+    if (t % 50 == 0) h.ObservePose(at(t), {1., 0.}, .1);
+  }
+  ASSERT_TRUE(h.residual_bias());
+  EXPECT_NEAR(*h.residual_bias(), .005, 1e-8);
+  EXPECT_NEAR(*h.Delta(at(3800), at(4000)), 0., 1e-8);
+  h.Add(at(4010), 2, 0.);
+  EXPECT_FALSE(h.residual_bias());
+}
+
+TEST(Wt102, InterpolatesBracketingFixesCapsPredictionAndRejectsConflictingShore) {
+  f1_mapping::HeadingHistory h;
+  f1_mapping::LakePose lake(h);
+  for (int t = 0; t <= 900; t += 10) h.Add(at(t), 1, 0.);
+  lake.Start(0, at(0), true);
+  lake.Fix(at(100), {1., 0.}, .5);
+  lake.Fix(at(200), {1.1, 0.}, .5);
+  ASSERT_TRUE(lake.Estimate(at(150)));
+  EXPECT_NEAR(lake.Estimate(at(150))->translation().x(), 1.05, 1e-9);
+  EXPECT_NEAR(lake.Estimate(at(300))->translation().x(), 1.2, 1e-9);
+  EXPECT_NEAR(lake.Estimate(at(700))->translation().x(), 1.3, 1e-9);
+  EXPECT_FALSE(lake.Estimate(at(701)));
+  EXPECT_FALSE(lake.Matched(at(300), ct::Rigid3d::Identity()));
+  const auto match = ct::Rigid3d::Translation({1.2, 0., 0.});
+  EXPECT_TRUE(lake.Matched(at(310), match));
+  EXPECT_FALSE(lake.ScanFresh(at(315)));
+  EXPECT_TRUE(lake.Matched(at(320), match));
+  EXPECT_TRUE(lake.ScanFresh(at(330)));
+  lake.WeakScan();
+  EXPECT_FALSE(lake.ScanFresh(at(330)));
+  lake.LoseFix(at(180));  // A delayed invalid sample cannot erase a newer fix.
+  EXPECT_TRUE(lake.Estimate(at(350)));
+  lake.LoseFix(at(355));
+  EXPECT_FALSE(lake.Estimate(at(360)));
+}
 }  // namespace

@@ -29,10 +29,10 @@ def test_centered_lines_and_bank_inset():
     assert len(lanes) == 3
     ys = sorted(leg.start[1] for leg in lanes)
     assert np.diff(ys) == pytest.approx([.8, .8])
-    # Centre the passes between the first and last represented sweep-grid rows.
-    assert abs(ys[0] - (47*g.res - ys[-1])) <= g.res + 1e-9
+    # The continuous water boundary is at 48 * res, including the last cell.
+    assert ys[0] == pytest.approx(48*g.res - ys[-1])
     for leg in lanes:
-        assert sorted((leg.start[0], leg.end[0])) == pytest.approx([.35, 4.4])
+        assert sorted((leg.start[0], leg.end[0])) == pytest.approx([.35, 4.45])
     assert all(a.end == b.start for a, b in zip(p.legs, p.legs[1:]))
     assert np.all(p.region) and p.band.any()
 
@@ -81,13 +81,15 @@ def test_start_at_nearest_waypoint_then_longer_distance(point, waypoint, reverse
     assert m.legs[-1].end == (route.legs[0].start if reverse else route.legs[-1].end)
 
 
-def test_tie_forward_and_entry_from_outside_map():
+def test_tie_forward_and_no_entry_from_outside_map():
     g, p = rectangular_route()
     p.legs = (Leg((.5, .5), (2.5, .5), "lane"), Leg((2.5, .5), (4.5, .5), "lane"))
-    m = Mission(g, p, Settings(), (2.5, -1.))
+    with pytest.raises(ValueError, match="连通水域"):
+        Mission(g, p, Settings(), (2.5, -1.))
+    m = Mission(g, p, Settings(), (2.5, .1))
     assert m.waypoint == 1 and not m.reverse
-    assert m.entry == Leg((2.5, -1.), (2.5, .5), "entry")
-    assert m.update((2.5, -1., math.pi/2)) == Output("FORWARD", 18)
+    assert m.entry == Leg((2.5, .1), (2.5, .5), "entry")
+    assert m.update((2.5, .1, math.pi/2)) == Output("FORWARD", 18)
     assert m.update((2.5, .5, math.pi/2)) == Output()
     assert m.entry is None and m.index == m.observed_cells == 0
 

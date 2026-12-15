@@ -8,9 +8,11 @@ import zlib
 
 
 _PALETTE = bytes(0 if value >= 128 else 2 if value > 50 else 1 for value in range(256))
+_WATER_PALETTE = _PALETTE[:10] + bytes([3]) + _PALETTE[11:]
+_MEASURED_FREE = bytes(int(i < 20) for i in range(256))
 
 
-def encode_map(message):
+def encode_map(message, *, water=False):
     """Encode the display palette only; the ROS occupancy grid stays unchanged."""
     info = message.info
     width, height = int(info.width), int(info.height)
@@ -26,12 +28,19 @@ def encode_map(message):
         raw = memoryview(message.data).cast("B").tobytes()
     except TypeError:
         raw = bytes(int(value) & 255 for value in message.data)
-    pixels = raw.translate(_PALETTE)
+    pixels = raw.translate(_WATER_PALETTE if water else _PALETTE)
     geometry = (message.header.frame_id, width, height, resolution, x, y, yaw)
-    signature = geometry, hashlib.sha256(pixels).digest()
+    # On tiny indoor maps the three display colours can stay unchanged while
+    # repeated observations finally cross the map-server free threshold.
+    has_free = not water and 1 in raw.translate(_MEASURED_FREE)
+    signature = geometry, water, has_free, hashlib.sha256(pixels).digest()
     packet = dict(frame_id=geometry[0], width=width, height=height, resolution=resolution,
                   origin=dict(x=x, y=y, yaw=yaw), encoding="indexed8_zlib",
                   data_zlib_base64=base64.b64encode(zlib.compress(pixels, level=1)).decode("ascii"))
+    if water:
+        packet["water_mode"] = "outdoor"
+    else:
+        packet["has_measured_free"] = has_free
     return signature, packet
 
 
@@ -51,13 +60,13 @@ class LatestMapEncoder:
         self.thread = threading.Thread(target=self._run, name="operator-map-encoder", daemon=True)
         self.thread.start()
 
-    def offer(self, message, *, frozen=False):
+    def offer(self, message, *, frozen=False, water=False):
         with self.condition:
             if self.closed or self.frozen_claimed:
                 return False
             if frozen:
                 self.frozen_claimed = True
-            self.pending = self.generation, message, frozen
+            self.pending = self.generation, message, frozen, water
             self.condition.notify()
             return True
 
@@ -86,9 +95,9 @@ class LatestMapEncoder:
                     self.condition.wait(timeout=max(.001, delay) if self.pending is not None else None)
                 if self.closed:
                     return
-            generation, message, frozen = job
+            generation, message, frozen, water = job
             try:
-                signature, packet = self.encoder(message)
+                signature, packet = self.encoder(message, water=True) if water else self.encoder(message)
                 error = None
             except Exception as exc:
                 signature = packet = None

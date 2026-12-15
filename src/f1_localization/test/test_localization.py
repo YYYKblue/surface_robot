@@ -109,3 +109,24 @@ def test_scan_overlap_uses_occupied_cells_instead_of_rectangle_boundary():
     assert occupied_map_overlap(
         [(0.15, 0.15)], .1, width, height, data,
         0., 0., 0., radius_m=.04) == 0.
+
+
+def test_registered_open_water_still_requires_seed_pose_continuity_and_stable_time():
+    gate = LocalizationGate(localization_config(stable_sec=.05))
+
+    def update(ms, *, x=0., active=True, fused=True):
+        now = 1_000_000_000 + ms*1_000_000
+        return gate.update(now, active, PoseSample(now, x, .1, 0.), None,
+                           registered_fix_with_heading=fused)
+
+    assert not update(0)
+    gate.accept_initial_pose(1_000_000_000)
+    assert not update(10, active=False)
+    assert not update(20)
+    assert update(90)
+    assert not update(100, fused=False)
+    assert not update(120)
+    assert update(180)
+    assert not update(200, x=.5)
+    assert gate.state == "PAUSED"
+    assert not update(300, x=.51)

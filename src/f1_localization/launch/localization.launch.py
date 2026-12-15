@@ -45,6 +45,10 @@ def nodes(context):
     localization_config = value("localization_config")
     use_rtk = value("use_rtk") == "true"
     heading = value("use_wt102_heading") == "true"
+    from f1_localization.map_io import saved_water_settings
+    saved_mode, pitch = saved_water_settings(map_path or state)
+    if saved_mode in ("outdoor", "indoor"):
+        use_rtk, heading = saved_mode == "outdoor", True
     basename = "rtk_localization.lua" if use_rtk else "localization.lua"
     result = []
     if value("publish_lidar_tf") == "true":
@@ -77,7 +81,7 @@ def nodes(context):
     # the frozen submaps into the /map OccupancyGrid consumed by RViz2.
     result.append(Node(package="cartographer_ros", executable=occupancy_grid,
         name="cartographer_occupancy_grid_node", output="screen", parameters=parameters,
-        arguments=["-resolution", value("occupancy_grid_resolution"),
+        arguments=["-resolution", str(pitch) if pitch else value("occupancy_grid_resolution"),
                    "-publish_period_sec", value("occupancy_grid_publish_period_sec"),
                    *(["-include_unfrozen_submaps=false"] if use_rtk and heading else [])]))
     # The manager validates the operator seed before starting a trajectory.
@@ -98,7 +102,8 @@ def nodes(context):
     # Keep the manager on the loaded map and the same fused trajectory options.
     fusion_parameters = {"use_rtk": use_rtk, "use_lake_pose": use_rtk and heading, "gnss_state_file": str(state)}
     if use_rtk:
-        fusion_parameters.update(configuration_directory=str(share / "config"), configuration_basename=basename)
+        fusion_parameters.update(configuration_directory=str(share / "config"), configuration_basename=basename,
+                                 require_fixed_position=True)
     manager_parameters.append(fusion_parameters)
     manager_remappings = []
     if value("cleaning_prefix"):

@@ -1,5 +1,8 @@
 """Manage Cartographer fixed-map localization from an operator-supplied initial pose."""
 
+from array import array
+from dataclasses import replace
+import json
 import math
 import subprocess
 import time
@@ -52,6 +55,12 @@ class LocalizationManager(Node):
         self.scan_topic = self.get_parameter("scan_topic").value
         self.trajectory_query_period_sec = self.get_parameter("trajectory_query_period_sec").value
         self.gate = LocalizationGate(self.config)
+        self.patrol_gate = None
+        if self.water_grid is not None:
+            grid = self.water_grid
+            self.patrol_gate = LocalizationGate(replace(self.config,
+                origin_x_m=grid.origin_x_m, origin_y_m=grid.origin_y_m, axis_yaw_rad=0.,
+                length_m=grid.width*grid.resolution_m, width_m=grid.height*grid.resolution_m))
         self.trajectory_id = None
         self._known_active_ids = set()
         self._known_trajectory_states = {}
@@ -117,6 +126,37 @@ class LocalizationManager(Node):
                 self.gnss = GnssPositions(self, origin, self._gnss_position)
                 if origin is None:
                     self.get_logger().info("Map has no GNSS origin; initialize manually before GNSS fusion")
+        if self.water_grid is not None:
+            self._publish_water_map(map_path, status_qos)
+
+    def _publish_water_map(self, path, qos):
+        import numpy as np
+
+        # The measured /map remains the only source for endpoint matching.
+        grid = self.water_grid
+        meta = json.loads(Path(path).expanduser().with_suffix(".water.meta.json").read_text())
+        if not self.gnss_reference or self.gnss_reference[0] is None:
+            raise ValueError("outdoor map has no geographic reference")
+        reference = self.gnss_reference[1]
+        if (meta["datum"] != self.gnss_reference[0].id or
+                not np.allclose(meta["map_from_enu"], [reference.x, reference.y, reference.yaw],
+                                atol=1e-6, rtol=0)):
+            raise ValueError("water layer and frozen map geographic references differ")
+        msg = OccupancyGrid()
+        msg.header.frame_id = self.config.map_frame
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.info.resolution = grid.resolution_m
+        msg.info.width, msg.info.height = grid.width, grid.height
+        msg.info.origin.position.x = grid.origin_x_m
+        msg.info.origin.position.y = grid.origin_y_m
+        msg.info.origin.orientation.w = 1.
+        cells = np.full(grid.free.shape, -1, dtype=np.int8)
+        cells[grid.free != 0] = 0
+        cells[grid.inferred] = 10
+        cells[grid.occupied != 0] = 100
+        msg.data = array('b', np.flipud(cells).tobytes())
+        self.water_pub = self.create_publisher(OccupancyGrid, "/f1/water_map", qos)
+        self.water_pub.publish(msg)
 
     def _declare_parameters(self):
         import dataclasses
@@ -127,6 +167,7 @@ class LocalizationManager(Node):
         # validation instead of applying another map's rectangle.
         self.use_lake_pose = self.declare_parameter("use_lake_pose", False, ParameterDescriptor(read_only=True)).value
         self.no_free_water = False
+        self.water_grid = None
         derived = self._map_geometry()
         for field in dataclasses.fields(LocalizationConfig):
             default = derived.get(field.name, math.nan if field.default is dataclasses.MISSING
@@ -171,7 +212,10 @@ class LocalizationManager(Node):
         from .localization import bounds_overrides
         try:
             if self.use_lake_pose:
-                from .map_io import load_occupancy
+                from .map_io import load_occupancy, resolve_patrol_map
+                patrol = resolve_patrol_map(path)
+                if patrol.name.endswith(".water.yaml"):
+                    self.water_grid = load_occupancy(patrol)
                 grid = load_occupancy(path, allow_empty_water=True)
                 self.no_free_water = not grid.region.any()
                 if self.no_free_water:
@@ -209,6 +253,8 @@ class LocalizationManager(Node):
         self.gate.stable_since_ns = None
 
     def _reject_initial_pose(self, reason):
+        if self.patrol_gate:
+            self.patrol_gate.mark_paused(reason)
         # Once a valid pose has been accepted, a malformed replacement is a
         # safety event.  Keep it latched until the operator explicitly
         # relocalizes instead of silently returning to the old ready pose.
@@ -242,6 +288,8 @@ class LocalizationManager(Node):
         source_stamp = stamp_ns(message.header.stamp) or max(now, 1)
         try:
             self.gate.accept_initial_pose(source_stamp, source)
+            if self.patrol_gate:
+                self.patrol_gate.accept_initial_pose(source_stamp, source)
         except ValueError as exc:
             self._set_gate_reason(str(exc))
             return False
@@ -279,6 +327,8 @@ class LocalizationManager(Node):
         self._pending_source = ""
         self._pending_since = None
         self.gate.reset("relocalization requested; waiting for a new RViz 2D Pose Estimate")
+        if self.patrol_gate:
+            self.patrol_gate.reset(self.gate.reason)
         self._publish_status(self._now_ns())
         if self.trajectory_id is None:
             candidates = sorted(self._known_active_ids - {int(self.reference_trajectory_id)})
@@ -545,12 +595,41 @@ class LocalizationManager(Node):
         if self.use_lake_pose and self._survey_source(now_ns) != "lidar":
             scan = pose = None
         self.gate.update(now_ns, active, pose, scan)
+        if self.patrol_gate:
+            self._update_patrol_gate(now_ns, active, scan)
         if self.no_free_water and self.gate.initial_pose_received and self.gate.state != "PAUSED":
             self._set_gate_reason("map has no confirmed free water for autonomous tasks")
         self._publish_status(now_ns)
 
+    def _update_patrol_gate(self, now_ns, active, scan):
+        gate, pose = self.patrol_gate, self._pose
+        if self.gate.state == "PAUSED":
+            gate.mark_paused(self.gate.reason)
+        source = self._survey_source(now_ns)
+        # During the short transfer from a reliable shore scan to GNSS, a
+        # fresh RTK fix and anchored gyro can already support the patrol.
+        fused = (source in ("gnss_imu", "lidar") and self.survey.registered
+                 and self.survey.position_fresh and self.survey.heading_valid
+                 and self.gnss_reference is not None and self.gnss_reference[0] is not None)
+        if source not in ("gnss_imu", "lidar"):
+            pose = None
+        if pose and self.water_grid.cell(pose.x, pose.y) != "free":
+            gate.update(now_ns, active, None, None)
+            if gate.state != "PAUSED":
+                gate.reason = "船位不在已建可巡游水域内"
+            return
+        gate.update(now_ns, active, pose, scan, registered_fix_with_heading=fused)
+        if gate.state == "PAUSED" and self.gate.state != "PAUSED":
+            self.gate.mark_paused(gate.reason)
+
     def _publish_status(self, now_ns):
         status = self.gate.as_dict(now_ns)
+        patrol = self.patrol_gate or self.gate
+        status.update(patrol_ready=patrol.ready, patrol_reason=patrol.reason,
+                      patrol_state=patrol.state, outdoor=self.water_grid is not None)
+        if self.patrol_gate:
+            view = patrol.as_dict(now_ns)
+            status.update(pose_fresh=view["pose_fresh"], pose_age_sec=view["pose_age_sec"])
         status.update(dict(map_id=self.map_id,
                            trajectory_id=-1 if self.trajectory_id is None else int(self.trajectory_id),
                            reference_trajectory_id=int(self.reference_trajectory_id),

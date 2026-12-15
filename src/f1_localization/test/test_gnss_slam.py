@@ -106,7 +106,7 @@ def test_mapping_save_reload_manual_seed_and_position_outages(tmp_path, monkeypa
                 lon = 114.25 + x / 102523.
                 lat = 23.25 + y / 110750.
                 body = (f"GNGGA,{utc},23{(lat-23)*60:09.6f},N,114{(lon-114)*60:09.6f},E,"
-                        "1,12,1.1,0,M,0,M,,")
+                        "4,12,1.1,0,M,0,M,,")
                 raw.publish(RawSentence(header=Header(stamp=stamp, frame_id="gnss_ant1"),
                                         sentence=f"${body}*{reduce(xor, body.encode()):02X}"))
 

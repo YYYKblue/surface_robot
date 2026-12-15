@@ -56,6 +56,7 @@ class OperatorGateway(RuntimeControl, TaskControl, Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self._init_runtime()
+        self.fixed_outdoor = self.declare_parameter("outdoor_map", False).value
         self.create_subscription(SurveyStatus, "/f1/survey/status", self._survey_update, 1)
         self.control_state = {}
         self.diagnostic_history = DiagnosticHistory(self._diagnostic_event)
@@ -93,6 +94,7 @@ class OperatorGateway(RuntimeControl, TaskControl, Node):
             self.create_subscription(kind, "/f1/rtk/" + topic, partial(self._rtk_sample, key), state_qos)
         self.create_subscription(ControlState, "/f1/control_state", self._control, state_qos)
         self.create_subscription(OccupancyGrid, "/map", self._map, map_qos)
+        self.create_subscription(OccupancyGrid, "/f1/water_map", partial(self._map, water=True), map_qos)
         scan_topic = self.get_parameter("scan_topic").value
         self.create_subscription(LaserScan, scan_topic, self._scan, state_qos)
         self.tick_timer = self.create_timer(.02, self._tick)
@@ -129,11 +131,16 @@ class OperatorGateway(RuntimeControl, TaskControl, Node):
                 self._stop_manual("manual control session changed" if identity_changed
                                   else "manual control unavailable")
 
-    def _map(self, message):
+    def _map(self, message, *, water=False):
+        outdoor = (self.runtime.get("water_mode") == "outdoor" if self.runtime_enabled
+                   else self.fixed_outdoor)
+        if water != outdoor:
+            return
         if self.runtime_enabled and (not self.runtime_accept_map or
                 message.header.stamp.sec * 10**9 + message.header.stamp.nanosec < self.runtime_epoch_ns):
             return
-        self.map_stream.offer(message, frozen=(self.runtime_enabled and self.runtime["mode"] == "localization"))
+        self.map_stream.offer(message, water=water,
+                              frozen=(self.runtime_enabled and self.runtime["mode"] == "localization"))
 
     def _publish_map(self):
         mapping = self.map_stream.take()
@@ -203,7 +210,7 @@ class OperatorGateway(RuntimeControl, TaskControl, Node):
                 "session_id": self.diagnostic_history.session,
                 "drive_output": self._drive_output(),
                 "client_id": client_id, "capabilities": ["task_selection", "initial_pose", "start_conditions", "task_stop", "task_resume", "task_tracks", "diagnostic_history", "forward_boost", "cleaning_speed_v1", "area_patrol_v1", "compact_stream_v1", "indexed8_map", "continuous_drive_percent_v1"]
-                    + (["mapping", "map_catalog", "map_delete", "map_unload", "on_demand_tasks"] if self.runtime_enabled else [])})
+                    + (["mapping", "map_catalog", "map_delete", "map_unload", "on_demand_tasks", "water_map_v1"] if self.runtime_enabled else [])})
             if self.map_data:
                 self.hub.send(client_id, self._map_packet())
             self.hub.send(client_id, {"type": "diagnostics", "diagnostics": self.diagnostic_history.view()})

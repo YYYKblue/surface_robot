@@ -1,11 +1,83 @@
 """Saved-map paths, occupancy masks and free-space bounds shared by consumers."""
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 
 
 class MapProfileError(ValueError):
     """The map cannot be turned into task geometry without guessing."""
+
+
+WATER_SUFFIXES = (".water.yaml", ".water.pgm", ".water.meta.json")
+INFERRED_PIXEL = 230
+
+
+def read_water_layer(path):
+    """Return the validated water YAML, metadata and pixels, or None for raw maps.
+
+    Legacy maps have no sidecars. A partial new snapshot must never silently
+    fall back to a smaller shoreline map or another survey's image.
+    """
+    import cv2
+    import numpy as np
+    raw, _ = resolve_map_files(path)
+    water, image, meta = (raw.with_suffix(s) for s in WATER_SUFFIXES)
+    mode = _meta(raw).get("water_mode")
+    if mode not in (None, "legacy", "indoor", "outdoor"):
+        raise MapProfileError(f"{raw.name} 建图模式无效")
+    if not any(p.exists() or p.is_symlink() for p in (water, image, meta)) and mode != "outdoor":
+        return None
+    try:
+        if mode not in (None, "outdoor") or any(
+                p.is_symlink() or not p.is_file() for p in (water, image, meta)):
+            raise ValueError("missing or conflicting water layer files")
+        info = json.loads(meta.read_text(encoding="utf-8"))
+        cfg = _meta(water)
+        if (not isinstance(info, dict) or info["version"] != 1 or info["frame_id"] != "map"
+                or info["mode"] != "outdoor" or info["inferred_pixel"] != INFERRED_PIXEL
+                or not isinstance(info["datum"], str) or not info["datum"].startswith("f1_gga_v2:")
+                or len(info["map_from_enu"]) != 3 or not all(math.isfinite(v) for v in info["map_from_enu"])
+                or type(info["observations"]) is not int or info["observations"] < 1
+                or type(info.get("water_capacity_exceeded", False)) is not bool
+                or not .1 <= info["no_echo_radius_m"] <= 30
+                or not .01 - 1e-8 <= info["resolution"] <= .5
+                or info["resolution"] != cfg["resolution"] or info["origin"] != cfg["origin"]
+                or type(info["height"]) is not int or type(info["width"]) is not int
+                or not 0 < info["height"] <= 16384 or not 0 < info["width"] <= 16384
+                or info["height"]*info["width"] > 16777216
+                or cfg["image"] != image.name or cfg.get("negate", 0) != 0
+                or not (1 - INFERRED_PIXEL / 255.) < cfg["free_thresh"] <= 50./255.
+                or not .5 <= cfg["occupied_thresh"] < 1
+                or len(cfg["origin"]) != 3 or cfg["origin"][2] != 0
+                or not all(math.isfinite(v) for v in cfg["origin"])):
+            raise ValueError("invalid water layer metadata")
+        pixels = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
+        if pixels is None or pixels.shape != (info["height"], info["width"]):
+            raise ValueError("water raster size mismatch")
+        allowed = np.zeros(256, dtype=bool)
+        allowed[[0, 205, INFERRED_PIXEL, 254]] = True
+        if not allowed[pixels].all() or pixels.max() < INFERRED_PIXEL:
+            raise ValueError("invalid or empty water raster")
+    except (OSError, TypeError, KeyError, ValueError, IndexError) as exc:
+        raise MapProfileError(f"{raw.stem} 水域地图无效: {exc}") from exc
+    return water, cfg, info, pixels
+
+
+def resolve_patrol_map(path):
+    """Select the paired water raster, keeping the raw stem as map ID."""
+    raw, _ = resolve_map_files(path)
+    layer = read_water_layer(raw)
+    return layer[0] if layer else raw
+
+
+def saved_water_settings(path):
+    """Return the saved mode and outdoor grid pitch. Legacy maps use launch settings."""
+    raw, _ = resolve_map_files(path)
+    layer = read_water_layer(raw)
+    if layer:
+        return "outdoor", float(layer[1]["resolution"])
+    return ("indoor" if _meta(raw).get("water_mode") == "indoor" else "legacy"), None
 
 
 def resolve_map_files(path):
@@ -58,7 +130,7 @@ def _meta(yaml_path):
     import yaml
     try:
         meta = yaml.safe_load(yaml_path.read_text())
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise MapProfileError(f"cannot read map yaml {yaml_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise MapProfileError(f"{yaml_path.name} is not a map yaml")
@@ -90,6 +162,7 @@ class Occupancy:
     free: object
     occupied: object
     region: object  # largest free connected component
+    inferred: object = None
 
     def xy(self, column, row):
         """Grid index to map metres; image row 0 is the top of the canvas."""
@@ -131,11 +204,11 @@ def load_occupancy(path, *, allow_empty_water=False):
         raise MapProfileError(f"cannot decode the map image for {yaml_path.name}")
     # map_server convention: occupancy probability is 1 - pixel/255 unless the
     # map is negated, so bright pixels are free space.
-    probability = 1. - pixels.astype(np.float64) / 255.
+    probability = 1. - np.arange(256, dtype=np.float64) / 255.
     if int(meta.get("negate", 0)):
         probability = 1. - probability
-    free = (probability < float(meta["free_thresh"])).astype(np.uint8)
-    occupied = (probability > float(meta["occupied_thresh"])).astype(np.uint8)
+    free = (probability < float(meta["free_thresh"])).astype(np.uint8)[pixels]
+    occupied = (probability > float(meta["occupied_thresh"])).astype(np.uint8)[pixels]
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(free, 8)
     if count > 1:
@@ -146,8 +219,9 @@ def load_occupancy(path, *, allow_empty_water=False):
     else:
         raise MapProfileError("map has no free region")
     height, width = pixels.shape
+    inferred = (pixels == INFERRED_PIXEL) if yaml_path.name.endswith(".water.yaml") else None
     return Occupancy(resolution, origin[0], origin[1], width, height,
-                     free, occupied, region)
+                     free, occupied, region, inferred)
 
 
 def occupancy_points(occupancy, mask):
@@ -160,6 +234,11 @@ def occupancy_points(occupancy, mask):
 
 
 def free_bounds(occupancy):
-    points = occupancy_points(occupancy, occupancy.region)
-    return (float(points[:, 0].min()), float(points[:, 1].min()),
-            float(points[:, 0].max()), float(points[:, 1].max()))
+    import numpy as np
+    # Avoid two full floating-point coordinate images for large lakes.
+    rows = np.flatnonzero(occupancy.region.any(axis=1))
+    cols = np.flatnonzero(occupancy.region.any(axis=0))
+    if not len(rows):
+        raise MapProfileError("map has no free region")
+    return tuple(map(float, (*occupancy.xy(cols[0], rows[-1]),
+                             *occupancy.xy(cols[-1], rows[0]))))

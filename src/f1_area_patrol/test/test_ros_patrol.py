@@ -170,3 +170,66 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
         node.destroy_node()
         peer.destroy_node()
         rclpy.shutdown()
+
+
+def test_outdoor_preset_patrol_readiness_and_unchanged_identity_gates(outdoor_map):
+    from f1_area_patrol.mission import Settings
+    rclpy.init()
+    node = PatrolNode(parameter_overrides=[Parameter("map", value=str(outdoor_map))])
+
+    def feedback(x=1., **overrides):
+        now = node.get_clock().now()
+        tf = TransformStamped()
+        tf.header.frame_id, tf.child_frame_id = "map", "base_link"
+        tf.header.stamp = now.to_msg()
+        tf.transform.translation.x, tf.transform.translation.y = x, 1.
+        tf.transform.rotation.w = 1.
+        node.tf.set_transform(tf, "test")
+        status = dict(ready=False, state="LOCALIZATION_PENDING", patrol_ready=True,
+                      patrol_reason="", map_id=node.map_id, trajectory_id=7,
+                      initial_pose_stamp_ns=5, stamp_ns=now.nanoseconds)
+        status.update(overrides)
+        node._localization(String(data=json.dumps(status)))
+        node._tick()
+
+    def action(name):
+        return node._action(name, None, Trigger.Response())
+
+    try:
+        assert node.map_id == str(outdoor_map.with_suffix(""))
+        assert node.cfg == Settings(4., .8, 1.5, 1.5, 25., 12.)
+        node.future.result(timeout=3.)
+        feedback()
+        assert node.spacing == node.route.spacing == 4.
+        assert node._spacing(SetLaneSpacing.Request(spacing_m=3.), SetLaneSpacing.Response()).success
+        node.future.result(timeout=3.)
+        feedback()
+        assert node.route.spacing == 3. and node.cfg.lookahead_m == 1.5
+        feedback(map_id=node.map_id+".water")
+        assert not action("start").success
+        feedback(stamp_ns=node.get_clock().now().nanoseconds-500_000_000)
+        assert not action("start").success
+        feedback()
+        node.loc_received -= .51
+        assert not action("start").success
+        feedback(x=14.)  # known free, but across the unknown strip
+        assert "连通水域" in action("start").message
+        feedback()
+        assert action("start").success
+        feedback(ready=True, state="LOCALIZATION_READY", patrol_ready=False,
+                 patrol_reason="巡游定位数据过期")
+        assert node.pause_kind == "fault" and node.reason == "巡游定位数据过期"
+        assert not action("resume").success and action("cancel").success
+        for change in (dict(trajectory_id=8), dict(initial_pose_stamp_ns=6)):
+            feedback()
+            assert action("start").success
+            feedback(**change)
+            assert node.pause_kind == "fault" and node.reason == "定位轨迹发生变化"
+            assert action("cancel").success
+        feedback()
+        assert action("start").success
+        feedback(x=12.05)  # unknown cell
+        assert node.pause_kind == "fault" and "连通水域" in node.reason
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
