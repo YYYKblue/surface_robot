@@ -139,14 +139,14 @@ def test_outdoor_drift_toward_unknown_corrects_early_and_pause_resets_course():
     leg = Leg((.5, 5.5), (29., 5.5), "lane")
     route = Plan((leg,), np.flipud(free), np.zeros_like(free), 0., 0., 4.)
     mission = Mission(grid, route, Settings.preset(True), leg.start)
-    assert mission.update((*leg.start, 0.)) == Output("FORWARD", 18)
+    assert mission.update((*leg.start, 0.)) == Output("FORWARD", 25)
     # Bow still parallel to the lane. The last displacement predicts a
     # crossing of the water edge before the nominal lookahead point.
     assert mission.update((.8, 5.68, 0.)) == Output("RIGHT", 15)
     assert mission.update((.8, 5.68, -.04)) == Output("RIGHT", 15)
-    assert mission.update((.8, 5.68, -.12)) == Output("FORWARD", 18)
+    assert mission.update((.8, 5.68, -.12)) == Output("FORWARD", 25)
     mission.resume((1.1, 5.85))
-    assert mission.update((1.1, 5.85, -.1)) == Output("FORWARD", 18)
+    assert mission.update((1.1, 5.85, -.1)) == Output("FORWARD", 25)
     with pytest.raises(WaterConnectionError):
         mission.update((1.5, 6.01, 0.))
 
@@ -168,11 +168,13 @@ def test_long_lanes_with_cross_current_and_delayed_turn_response(outdoor, length
     yaw = speed = yaw_rate = 0.
     # Synthetic 10 Hz kinematic feedback with inertial lag. These values
     # only exercise the follower and are not calibrated vessel dynamics.
+    # Keep the model gain fixed when changing the patrol drive setting.
+    metres_per_second_per_percent = .5 / 18
     for _ in range(40000):
         demand = mission.update((x, y, yaw))
         if mission.index == len(mission.legs):
             break
-        target = .5*demand.percent/18 if demand.direction == "FORWARD" else 0.
+        target = metres_per_second_per_percent*demand.percent if demand.direction == "FORWARD" else 0.
         speed += (target-speed)*.1/.45
         yaw_rate += (dict(LEFT=.52, RIGHT=-.52).get(demand.direction, 0.)-yaw_rate)*.1/.25
         yaw += .1*yaw_rate

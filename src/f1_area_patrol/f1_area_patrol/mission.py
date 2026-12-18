@@ -22,8 +22,8 @@ class Settings:
     slowdown_m: float = .35
     turn_enter_deg: float = 20.
     turn_exit_deg: float = 10.
-    drive_percent: int = 18
-    slow_percent: int = 14
+    drive_percent: int = 25
+    slow_percent: int = 15
     turn_percent: int = 15
 
     @classmethod

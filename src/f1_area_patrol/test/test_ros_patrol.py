@@ -1,6 +1,7 @@
 """ROS node integration with synthetic map-frame localization and TF."""
 import json
 import math
+from pathlib import Path
 import time
 
 import numpy as np
@@ -102,7 +103,9 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
     (tmp_path / "water.pgm").write_bytes(b"P5\n100 60\n255\n"+bytes([255])*6000)
     path.write_text("image: water.pgm\nresolution: 0.05\norigin: [0,0,0]\noccupied_thresh: 0.65\nfree_thresh: 0.196\n")
     rclpy.init()
-    node = PatrolNode(parameter_overrides=[Parameter("map", value=str(path)), Parameter("output_enabled", value=True)])
+    config = Path(__file__).resolve().parents[1] / "config" / "area_patrol.yaml"
+    node = PatrolNode(cli_args=["--ros-args", "--params-file", str(config)],
+                      parameter_overrides=[Parameter("map", value=str(path)), Parameter("output_enabled", value=True)])
     peer = Node("patrol_simulated_bridge")
     executor = SingleThreadedExecutor()
     executor.add_node(node)
@@ -154,16 +157,22 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
         reply = start.call_async(Trigger.Request())
         wait_for(reply.done)
         assert reply.result().success
-        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 18 for c in commands))
-        yaw -= math.pi/2
+        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 25 for c in commands))
+        heading = yaw
+        yaw = heading - math.pi/2
         wait_for(lambda: any(c.direction == ActuatorCommand.LEFT and c.speed_percent == 15 for c in commands))
+        yaw = heading + math.pi/2
+        wait_for(lambda: any(c.direction == ActuatorCommand.RIGHT and c.speed_percent == 15 for c in commands))
+        yaw = heading
+        xy = first.end[0] - .30*math.cos(yaw), first.end[1] - .30*math.sin(yaw)
+        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 15 for c in commands))
         assert state.owner.startswith("patrol:") and all(c.token=="patrol-token" and not c.brush_enabled for c in commands)
         for command in commands:
             assert not command.thrust_enabled and command.thrust_percent == command.brush_percent == 0.
-            assert command.mode == (ActuatorCommand.BACK if command.direction in
-                                    (ActuatorCommand.LEFT, ActuatorCommand.RIGHT) else ActuatorCommand.FRONT)
+            assert command.mode == ActuatorCommand.BOTH
         state.source = "RC"
         wait_for(lambda: bool(releases) and commands[-1].direction==ActuatorCommand.STOP and not commands[-1].thrust_enabled)
+        assert commands[-1].speed_percent == 0
         assert releases == ["patrol-token"] and node.pause_kind=="fault" and not node.lease.token
     finally:
         executor.shutdown()

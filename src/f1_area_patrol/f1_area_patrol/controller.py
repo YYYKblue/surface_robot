@@ -280,7 +280,7 @@ class PatrolNode(Node):
                            self.loc.get("stamp_ns", 0) + 500_000_000)
         msg = ActuatorCommand(computed_at=stamp(now), valid_until=stamp(deadline),
             direction=getattr(ActuatorCommand, output.direction), speed_percent=output.percent,
-            mode=ActuatorCommand.BACK if output.direction in ("LEFT", "RIGHT") else ActuatorCommand.FRONT)
+            mode=ActuatorCommand.BOTH)
         self.preview.publish(msg)
         if self.lease:
             self.lease.publish(msg)

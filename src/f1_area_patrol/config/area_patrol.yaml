@@ -13,8 +13,9 @@ area_patrol:
     outdoor_slowdown_m: 1.5
     outdoor_turn_enter_deg: 25.0
     outdoor_turn_exit_deg: 12.0
-    drive_percent: 18
-    slow_percent: 14
+    # Four-wheel drive (BOTH) for indoor and outdoor patrol.
+    drive_percent: 25
+    slow_percent: 15
     turn_percent: 15
     # Set heading_deg to fix the sweep axis in the map (+X is zero).
     # heading_deg: 90.0

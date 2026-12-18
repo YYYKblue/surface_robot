@@ -89,7 +89,7 @@ def test_tie_forward_and_no_entry_from_outside_map():
     m = Mission(g, p, Settings(), (2.5, .1))
     assert m.waypoint == 1 and not m.reverse
     assert m.entry == Leg((2.5, .1), (2.5, .5), "entry")
-    assert m.update((2.5, .1, math.pi/2)) == Output("FORWARD", 18)
+    assert m.update((2.5, .1, math.pi/2)) == Output("FORWARD", 25)
     assert m.update((2.5, .5, math.pi/2)) == Output()
     assert m.entry is None and m.index == m.observed_cells == 0
 
@@ -98,10 +98,10 @@ def test_hysteresis_slowdown_end_tolerance_and_excess_overshoot():
     g, p = rectangular_route()
     m = Mission(g, p, Settings(), p.legs[0].start)
     assert m.update((.5, .5, math.radians(16))) == Output("RIGHT", 15)
-    assert m.update((.5, .5, math.radians(9))) == Output("FORWARD", 18)
-    assert m.update((.5, .5, math.radians(19))) == Output("FORWARD", 18)
+    assert m.update((.5, .5, math.radians(9))) == Output("FORWARD", 25)
+    assert m.update((.5, .5, math.radians(19))) == Output("FORWARD", 25)
     assert m.update((.5, .5, math.radians(-21))) == Output("LEFT", 15)
-    assert m.update((4.2, .5, 0.)) == Output("FORWARD", 14)
+    assert m.update((4.2, .5, 0.)) == Output("FORWARD", 15)
     assert m.update((4.53, .88, 0.)) == Output()
     assert m.index == m.finished_lanes == 1
     assert m.update((4.5, .6, 0.)) == Output("LEFT", 15)
@@ -117,8 +117,8 @@ def test_short_leg_and_stationary_feedback():
     m = Mission(g, p, Settings(), (2., 1.))
     for _ in range(1100):
         assert m.update((2., 1., math.pi/2)) == Output("RIGHT", 15)
-        assert m.update((2., 1., 0.)) == Output("FORWARD", 14)
-    assert m.update((2.14, 1., 0.)) == Output("FORWARD", 14)
+        assert m.update((2., 1., 0.)) == Output("FORWARD", 15)
+    assert m.update((2.14, 1., 0.)) == Output("FORWARD", 15)
     assert m.update((2.16, 1., 0.)) == Output()
 
 
