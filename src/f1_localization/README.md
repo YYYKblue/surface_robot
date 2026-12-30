@@ -2,6 +2,12 @@
 
 从 `f1_pool_cleaning` 拆出的独立定位包。负责加载 Cartographer 冻结地图、发布栅格地图、处理初始位姿、管理纯定位轨迹，以及检查定位是否可供任务使用。本包不依赖清洗包或 bridge，不发布执行器命令，也不申请控制租约。
 
+## 在 App 中重定位
+
+1. 选择同名主地图，点“使用此地图”，再到“自动任务”点“开始定位”。在已建水域内给出船体中心和船头方向并发布。室内尽量在可辨认的拐角附近初始化。
+2. 室外可以在已经覆盖的湖心初始化。固定解能修正大致的平移误差，船头尽量指准。单天线只测位置，WT102 只能累计转角，静止或横漂时无法从位置恢复真实船头。若起始朝向偏差过大，重新给位姿或到可靠岸线重新匹配。
+3. 观察位置与朝向是否随实船连续变化。室外“可巡游”可以先于清洗就绪。室内巡游和沿墙清洗都需要可靠扫描。仅有卫星位置和角速度时不开放沿墙清洗。
+
 ## 独立构建与启动
 
 下面为 PC 开发工作空间的符号链接安装示例。Nano 沿用复制安装，构建方式见 [Nano 编译步骤](../../DEPLOY_NANO.md#5-nano编译)；两种方式不要在同一已有构建目录中直接混用。
@@ -17,7 +23,7 @@ ros2 launch f1_localization localization.launch.py \
 
 本包构建依赖包括接口、雷达驱动、RTK 驱动、WT102 驱动和建图配置包。定位入口不会重复启动 PAVO2，默认输入 `/pavo2_scan`。
 
-`map:=` 接受主 `.pbstream` 或配套 `.yaml` 路径，也支持 `load_state_filename:=`。请一起同步同名 `.pbstream`、`.yaml`、`.pgm`。室外图还需全部 `.water.*` 文件。重载校验文件几何、地理原点和冻结状态内的配准变换。详见[两种水域的手动初始化与巡游](../../docs/WATER_MAPPING_AND_PATROL.md)。
+`map:=` 接受主 `.pbstream` 或配套 `.yaml` 路径，也支持 `load_state_filename:=`。请一起同步同名 `.pbstream`、`.yaml`、`.pgm`。室外图还需全部 `.water.*` 文件。重载校验文件几何、地理原点和冻结状态内的配准变换。参见[水域地图保存](../f1_mapping_bringup/README.md#保存与重载)和[巡游规划](../f1_area_patrol/README.md)。
 
 加载地图后，通过 App 或 RViz 的 `2D Pose Estimate` 给出船中心和船头朝向。定位管理器将初始位姿换算到活动轨迹的跟踪原点。雷达扫描与冻结地图匹配，任务从 `map → base_link` 取得船体位姿。
 
@@ -31,7 +37,6 @@ ros2 topic echo /f1/survey/status
 ```
 
 室外在全无回波的位置也可从人工指定的船头方向开始推算。`localization_status` 的 `patrol_ready`、`patrol_state`、`patrol_reason` 独立表示巡游就绪度。先确认当前轨迹和位姿有效、稳定且处于水域空闲格，再要求有配准固定解与连续航向或可靠的雷达匹配。仅有 RTK + IMU 时，清洗 `ready` 和 `localization_ready` 仍为假。重连陀螺后如无岸线可重新发布初始位姿。已有独立串口驱动时加 `start_wt102_driver:=false`。
-
 
 可在加载前检查地理参考。第一行 `reference` 是参考轨迹首节点，第二行是原点经纬度及其地图变换。支持新地图的 `f1_gga_v2:` 和旧地图的 `f1_enu_v1:` 标记。
 
@@ -99,8 +104,6 @@ launch 使用安装目录中的 Lua 配置；`localization_config:=...yaml` 只�
 
 用同一地图、同一静止船位和相近初始位姿重复比较调整前后：记录初始位姿发布至 RViz2 激光与多个方向的地图轮廓持续贴合的耗时，同时观察 CPU、TF/扫描新鲜度和 Cartographer 队列积压。`LOCALIZATION_READY` 不能替代实际对齐检查。若负载持续过高，可逐项放宽时间阈值或优化节点间隔；恢复原行为则删除新增的时间阈值覆盖，并将优化节点间隔恢复为 20。
 
-本机验证（2026-11-03）：本包构建成功，launch 测试 3/3 通过；在隔离的 ROS 域中使用系统 Cartographer 加载安装后的 Lua 和 `lidar_20261021_145054.pbstream`，通过 `StartTrajectory` 提交初始位姿，确认参考轨迹为 FROZEN、新轨迹为 ACTIVE。该检查未输入真实激光，也未连接执行器，只验证配置加载和轨迹启动，不证明实船提速或 Nano 负载满足要求。
-
 ## 代码归属
 
 - `localization.py`：定位门控、初始位姿校验、扫描/地图重合与地图范围参数转换。
@@ -111,19 +114,6 @@ launch 使用安装目录中的 Lua 配置；`localization_config:=...yaml` 只�
 - `config/localization.lua`、`localization.rviz`：纯雷达定位和显示配置。
 
 矩形四边、大 L 路线推导继续保留在 `f1_pool_cleaning/map_profile.py`，其底层地图读取来自本包。旧 `map_profile` 的公共地图辅助函数保留导入兼容；定位包不会反向导入清洗包。
-
-## 升级兼容与部署
-
-旧入口仍保留为转发，仅有一份定位实现：
-
-```bash
-ros2 launch f1_pool_cleaning pool_localization.launch.py map:=/path/to/reference.pbstream
-ros2 run f1_pool_cleaning pool_localization --ros-args ...
-```
-
-直接运行节点仍需传入原有地图、Cartographer 配置目录等参数，推荐使用 launch。Python 导入路径已迁至 `f1_localization.localization` 和 `f1_localization.localization_node`；Lua/RViz 路径改为本包 `config/localization.lua`、`config/localization.rviz`，外部脚本如写死旧路径需更新。
-
-首次升级应停止旧节点，在保存现场自定义配置后，同步新增定位包和两个清洗包，并传播已迁走文件的删除。不要只覆盖旧清洗目录。重新生成相关包的 build/install，或在全新的构建与安装目录构建，避免残留旧 Python 模块、配置和测试结果。Nano 的操作步骤见[部署指南](../../DEPLOY_NANO.md#定位拆包升级)。
 
 ## 验证
 
@@ -137,12 +127,3 @@ colcon test-result --test-result-base build/f1_localization --verbose
 ```
 
 测试包括定位门控、地图读取、launch 组装和使用模拟服务的定位管理器。另有 `gnss_slam` 使用合成扫描和 GNSS 观测驱动真实 Cartographer，验证写入地理参考、重载后人工初始化、后端产生位置约束、传感器数据中断、人工重定位和正常退出。测试在隔离 ROS 域使用临时地图，实船定位精度需现场确认。
-
-### 本次拆包验证记录（2026-10-30）
-
-以下保留拆包当时的结果和包数量。后续网关联调记录了本机 DDS 大消息接收问题及使用隔离配置后的回归通过结果，见[网关验证记录](../f1_operator_gateway/README.md#验证)；不应将下述历史超时当作当前仍未解决的结论，也不能将后续本机测试视为实船验收。
-
-- 在独立构建/安装目录仅构建本包及两个仓库依赖，确认没有清洗包或 bridge 时定位节点仍可导入；随后完成清洗包构建，并重建当前工作空间的三个受影响包。
-- 通过 CTest 执行：定位包 14/14 项通过，矩形清洗 182/183 项通过，大 L 21/22 项通过。两个未通过用例均为组合启动后未收到任务状态；用拆分前提交 `2528c72` 的控制器、地图工具和启动文件在同一环境中也复现了同类超时，因此本次不能报告完整回归全通过。超时根因尚未确定。
-- 使用本地真实地图检查新定位入口、旧定位兼容入口、矩形 bringup 和大 L bringup：四个入口均能发布地图与定位状态，每次仅有一套定位，bridge 和硬件输出关闭。该检查没有真实扫描输入，不验证定位精度。
-- 两张本地地图的任务几何及定位范围与拆分前逐项相同；定位门控函数、Lua 和 RViz 配置内容保持原行为；`git diff --check` 通过。

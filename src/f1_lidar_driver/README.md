@@ -1,26 +1,12 @@
 # f1_lidar_driver：项目内 PAVO2 驱动
 
-从 Nano 原使用的 `pavo2_ros` 2.1.2 适配源码迁入 `surface_ws`。本包直接编译厂商 SDK 和 ROS 2 节点，不需要 `/home/nvidia/ros2_ws` 的源码、库文件或环境。2026-11-11 用户提供的实机服务输出确认 Nano 已运行本包，并已接入 PAVO2-LS-50HC 全圆雷达。
+本包直接编译厂商 SDK 和 ROS 2 节点，来源与许可见[第三方说明](vendor/PROVENANCE.md)。
 
-## 当前设备与换装记录（2026-11-11）
+## 设备与扫描基准
 
 当前实机为 **PAVO2-LS-50HC，360°**，替换此前约 280° 的雷达。用户确认安装外参没有改变：`x=-0.2143195 m`、`y=0`、`yaw=π`；TF 和清洗感知继续沿用原值，话题 `/pavo2_scan`、帧名 `pavo2s_frame` 保持不变。
 
-用户在 Nano 执行 `scan_check --samples 200 --timeout 15` 并提供以下结果：
-
-| 项目 | 实测结果 |
-|---|---|
-| 接收帧数 / 频率 | 200 帧 / 约 50.35 Hz |
-| 每帧点数 | 4500 |
-| 首尾点角度跨度 / 角分辨率 | 约 359.92° / 0.08° |
-| 声明扫描周期 | 约 0.02 s |
-| 有效回波比例 | 约 84.98% |
-| 时间戳倒退、重复 / 元数据错误 | 均为 0 |
-| 检查结果 | `issues=[]` |
-
-359.92° 是全圆离散采样的首尾点跨度。本次约 4 秒的采样确认现有驱动可接收并解析全圆扫描；有效比例随现场环境变化，不作为固定合格阈值。用户随后反馈换装后的建图、定位和矩形清洗任务效果良好；这是用户现场试用反馈，不扩展为定量精度、长期稳定性或全向避障验收。
-
-本次仓库同步仅更新视场显示和当前设备说明，不调整扫描驱动、安装外参、感知/控制参数或测试。Nano 上已完成的是硬件换装；本次查看器更新仍需同步、构建后使用。
+现场 200 帧样本约 50.35 Hz、4500 点/帧、0.08°/点。复核用 `ros2 run f1_mapping_bringup scan_check --samples 200 --timeout 15`。全圆扫描仍可能受船体或支架遮挡。
 
 ## 职责与兼容性
 
@@ -28,7 +14,7 @@
 - 默认话题 `/pavo2_scan`、坐标系 `pavo2s_frame`；现有 Cartographer、网关和清洗感知可继续订阅。
 - 包名变为 `f1_lidar_driver`，可执行文件和节点名保留 `pavo2_scan_node`。SDK 保留原始零距离标记，供 ROS 节点跳过被滤波器补值的无回波束；视场标记已适配全圆显示，详见 [来源记录](vendor/PROVENANCE.md)。
 - 距离/角度换算、无效回波置零、读取前取时间戳、Reliable/depth=10 QoS 和现有超时重连行为均保留。首次连接失败仍退出，自动服务继续采用原有启动等待与重试策略。
-- `/pavo2_scan` 保留零距离无效束，Cartographer 与清洗继续使用此话题。订阅 `/pavo2_scan/water` 时另发同时间戳、同安装方向的扫描。原始无回波为 `+inf`，其他无效束为 `NaN`，有效束保留米制距离。专用扫描要求角度等间隔，采用 SensorDataQoS。参见[室外水域观测规则](../../docs/WATER_MAPPING_AND_PATROL.md)。
+- `/pavo2_scan` 保留零距离无效束，Cartographer 与清洗继续使用此话题。订阅 `/pavo2_scan/water` 时另发同时间戳、同安装方向的扫描。原始无回波为 `+inf`，其他无效束为 `NaN`，有效束保留米制距离。专用扫描要求角度等间隔，采用 SensorDataQoS。参见[室外水域观测规则](../f1_mapping_bringup/README.md#无回波区域)。
 - RViz 和视场标记是可选查看工具。`lidar_view.launch.py` 仅启动查看器，不额外启动驱动。默认视场为 -180° 至 +180°，轮廓显示为圆周；示意不裁剪扫描，也不代表所有方向均有有效回波。保留的 100 m 显示半径和软件量程上限不代表该设备的实测有效距离。
 
 ## PC / Nano 分别构建
@@ -84,7 +70,7 @@ ros2 launch f1_lidar_driver lidar_view.launch.py
 
 ## Nano 由操作者切换现有开机服务
 
-2026-10-31 只读检查确认 Nano 现有 `/etc/systemd/system/pavo2-scan.service` 已启用，但仍指向旧 `ros2_ws`。其旧源码当前存在。以下步骤需要你同步本仓库到 Nano、在 Nano 构建成功后执行；本次 PC 修改没有替换或重启远端服务。
+在 Nano 构建完成后，用 `systemctl cat pavo2-scan.service` 核对现有启动路径。首次安装且没有原服务时跳过备份和停止旧服务两步。
 
 1. 在没有建图、定位或清洗作业运行时切换，先备份现有服务：
 
@@ -133,7 +119,5 @@ colcon test-result --test-result-base build/f1_lidar_driver --verbose
 ```
 
 测试固定使用本机隔离 ROS 域 178 和 localhost DDS：检查原生产转换函数的角度、距离、强度、翻转、时间戳和 QoS，以及已安装 launch 和服务启动脚本读取自定义配置、首次连接失败退出。启动前探测使用模拟 ping，验证配置来源、成功后结束及不可达时继续交给驱动处理。连接失败测试只访问 loopback，不连接 Nano 或物理雷达。`test/cyclonedds_localhost.xml` 仅用于测试。
-
-2026-10-31 PC 验证记录：`--packages-up-to f1_operator_gateway` 构建全部 8 个项目包成功；雷达包 9 个测试用例通过（2 个 C++、7 个 Python），现有建图包 22 个测试通过；21 个保留的驱动源码、SDK 及来源资料文件与导入记录的 SHA-256 一致。`colcon test-result` 还会计入 3 个 CTest 汇总项，显示 12 tests，不表示有 12 个独立用例。
 
 PC x86_64 构建和模拟消息验证不能替代 Nano ARM64 构建、真实扫描精度、断线恢复或开机验收。

@@ -1,4 +1,4 @@
-"""Read-only Modbus RTU transactions for the four probes in docs/water."""
+"""Read-only Modbus RTU transactions for the four probes on the shared RS-485 bus."""
 import select
 import struct
 import time

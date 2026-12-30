@@ -2,9 +2,7 @@
 
 Windows App 同时连接水面 `:8765` 与水下 `:8766`。本服务在同一台 Nano 上运行，集成水下网络网关、控制会话和 RS485 桥接，不依赖 ROS，也不占用 F103 串口。
 
-2026-11-12 已部署至 `192.168.1.188`，新服务开机启用，旧 `nano-h7-bridge.service` 已停止并禁用。H7 适配器缺席时稳定待机，详细状态、验证范围及备份路径见[部署记录](../docs/UNDER_CONTROL_NANO_DEPLOYMENT.md)。新增缺席启动/模拟拔插测试后，水下服务测试为 35 项通过。
-
-机器人 A 的水面控制板为 F103。直连 Nano 的黑色和蓝色水下板使用同一套共享 RS485 V4 协议（版本字节 `0x42`）。两套固件分别在 [黑色 H7](../under/black/H7_under/README.md) 与 [蓝色 H7](../under/blue/H7_under_blue/README.md)。上述 2026-11-12 记录对应当时的 V6 服务。
+机器人 A 的水面控制板为 F103。黑色和蓝色水下 H7 共用 RS485 V4 协议（版本字节 `0x42`）。固件源码另存于本地 `under/black/H7_under` 和 `under/blue/H7_under_blue`，Git 检出不包含这些目录。
 
 ## 启动与部署
 
@@ -33,7 +31,7 @@ sudo systemctl enable --now under-control.service
 journalctl -u under-control.service -n 100 --no-pager
 ```
 
-模板默认 `UNDER_MOTION_ENABLED=false`。核验停止握手与板端反馈后，设置为 `true` 并重启此服务才允许运动。2026-11-12 实际部署的配置已为 `true`，但当时 H7 缺席，尚未完成实机握手与运动验收；不要用模板覆盖现有配置。首次安装、升级和排查命令见 [Nano 部署指南](../DEPLOY_NANO.md#水下-h7独立服务与可选设备自启动)。停止并禁用 `under-control.service` 即可撤销部署，水面 `f1-operator.service` 不依赖它；恢复旧 H7 服务前先核对串口已释放。网络用于现有可信局域网，未增加登录或 TLS。
+模板默认 `UNDER_MOTION_ENABLED=false`。核验停止握手与板端反馈后，设置为 `true` 并重启此服务才允许运动。升级时先检查现场配置，避免模板覆盖。首次安装、升级和排查命令见 [Nano 部署指南](../DEPLOY_NANO.md#水下-h7独立服务与可选设备自启动)。停止并禁用 `under-control.service` 即可撤销部署，水面 `f1-operator.service` 不依赖它；恢复旧 H7 服务前先核对串口已释放。网络用于现有可信局域网，未增加登录或 TLS。
 
 ## App 操作
 
@@ -70,16 +68,4 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest operator_app/test -q
 
 测试覆盖现场原始 V4 帧、错误 CRC、分包、ACK 和控制代次。黑、蓝两个本地固件分别使用 gcc 编译通信、控制和电机源码，与串口伪终端、WebSocket 和 Qt 操作台离线联测。缺少相应固件源目录时，pytest 会报告跳过。
 
-2026-11-12 分阶段验证记录：
-
-- 初始双机版本：服务相关 34 项与 App 110 项在 Linux 合计 144 项通过、无跳过；真实 Windows 的 App 110 项通过。exe 完成原生 mock 启动和正常退出，此阶段尚未部署 Nano。
-- 增加 H7 缺席启动与模拟拔插处理后：单独重跑水下服务测试，35 项通过；此阶段未重跑 App 联合测试。
-- 随后已完成 Nano 部署及约 12 秒、123 条无 H7 遥测检查，旧 H7 桥已停用，详见[部署记录](../docs/UNDER_CONTROL_NANO_DEPLOYMENT.md)。没有连接实际 H7 串口或驱动电机，也未通过重启 Nano 验证开机过程。
-
-受限沙箱无法正常完成本机 asyncio/socket 测试，上述网络与 PTY 测试在允许本机套接字的执行环境完成。Windows 分发包中的构建信息是打包时的快照，不表示后续 Nano 部署状态。
-
 实机验收项目包括两种机型的识别与停止握手、方向、松键停车、拔插与重新握手，以及水质和 RTK 同时在线时的端口发现。
-
-2026-12-01，针对新版固件完成离线联测。黑色、蓝色 H7 的实际 C 源码分别编译后，通过授权轮询、停止握手、四方向、ACK、超时及虚拟串口/WebSocket/Qt 链路测试。加载 ROS 工作区与本机 Qt 后，`under_control/test` 和 `operator_app/test` 共 191 项通过，无跳过，其中包含对静默水质适配器和持续输出 GNSS 的模拟检查。联测使用 Nano 直连线的被动抓包帧作协议样本。
-
-当日 16:55 已将 V4 服务部署到 `192.168.1.188`。Nano 本机通过 31 项协议及无串口服务测试。更新后 `under-control.service` 已启用自启动并监听 8766，自动识别等待 H7 接入。部署时两只 CH340 分别由 RTK 和水质进程占用，实际 H7 双向握手与动作仍待接回板卡验证。Windows 端使用本次更新的机器人 A 操作台。

@@ -42,7 +42,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(DIRECTORY launch config rviz DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/scan_check scripts/gnss_positions DESTINATION lib/${PROJECT_NAME})
 install(FILES src/cartographer_2_0_9004/LICENSE DESTINATION share/${PROJECT_NAME}/cartographer)
-install(FILES README.md README_LIDAR.md CARTOGRAPHER_PRINCIPLES.md DESTINATION share/${PROJECT_NAME})
+install(FILES README.md DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)

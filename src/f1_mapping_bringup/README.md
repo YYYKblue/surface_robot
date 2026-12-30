@@ -1,21 +1,42 @@
 # F1 激光雷达与 GNSS 建图
 
-Cartographer 以 PAVO2 的 `/pavo2_scan` 做局部扫描匹配。App 按室内、室外选择传感器。命令行省略模式时沿用旧版入口。详见[两种水域的操作、快照和验收](../../docs/WATER_MAPPING_AND_PATROL.md)。
+## 选择建图模式
+
+App 新图默认室内。直接运行 `lidar_mapping.launch.py` 且省略模式时使用 `legacy`，默认启用 RTK，关闭 WT102。室内外模式会覆盖这两个开关。
+
+| App 新建地图 | 位置与航向 | 巡游地图 | 起始参数 |
+|---|---|---|---|
+| 室内封闭水域 | PAVO2 匹配墙面，WT102 辅助角度预测，关闭 RTK 融合 | 原始激光栅格的已知空闲区 | 栅格 0.05 m，主线间距 0.80 m |
+| 室外开阔水域 | 岸边配准后使用千寻 RTK 固定解估计位置，用雷达匹配和 WT102 估计船头方向 | 水域栅格中的实测和推定空闲区 | 栅格 0.20 m，无回波半径 3 m，主线间距 4 m |
+
+### 在 App 中建图
+
+1. 在“建图与选图”选择环境。室外先检查千寻差分和 GGA 固定解，确认雷达有真实岸线回波，选择栅格和推定半径，再点“开始建图”。从有拐角、立柱或相邻两段岸线的地方开始，避开只有一条漫长直线的位置。
+2. 船尽量静止 3–5 秒，让 WT102 估计剩余零偏。室外查看“陀螺已校准”，随后沿岸缓慢移动约 5–10 m。以“地理参考已建立”、固定解有效、连续航向有效、水域图已写入为准。未配准时继续沿有稳定回波的岸线移动。**不要直接驶入湖心。**
+3. 室内直接沿池壁和拐角缓慢探索。室内无卫星信号不影响启动，若雷达也失去可匹配的结构，单独的陀螺无法维持位置。
+4. 室外沿岸记录已知边界，再手动平行往返补齐湖心，检查各条带之间是否相连。App 中蓝灰色表示实测空闲，青色表示推定空闲，深色为未知。初到另一段岸线时放慢速度，给激光图足够的重复观测。水域图画出障碍时，普通激光图可能还没有积累到占用阈值。定期回到有稳定特征的岸边，检查地图有无重影、航向是否一致，再继续下一片区域。
+5. “保存快照”后可继续探索，“保存并结束”成功后退出。两者都支持在湖心已取得有效位姿并已有水域观测时保存。先预览再决定是否补图。断流期间走过的路径可能留下缺口，需重新经过。
+
+建图时的手动航线间距与之后的巡游间距分别设置。推定半径为 3 m 时，可先按约 4 m 间距补图，检查条带是否相连。推定空闲区仍可能存在细绳、低矮物、遮挡或水下障碍。巡游按地图规划，没有实时避障和净空检查。
+
+### 命令行调试
+
+加载[实机环境](../../DEPLOY_NANO.md#6-nano检查安装结果)，确认雷达驱动已运行，避免与 App 建图会话或已运行的定位进程冲突。检查扫描频率、时间戳、帧名与有效回波，再从以下三个入口中任选一个。
 
 ```bash
-ros2 launch f1_mapping_bringup lidar_mapping.launch.py
-# 有图形桌面时可同时打开 RViz：
-ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_rviz:=true
+ros2 run f1_mapping_bringup scan_check --samples 100
+# 室内
+ros2 launch f1_mapping_bringup lidar_mapping.launch.py water_mode:=indoor
+# 室外，先确认 RTK 和差分服务
+ros2 launch f1_mapping_bringup lidar_mapping.launch.py water_mode:=outdoor resolution:=0.20 no_echo_radius_m:=3
+# 纯雷达对照，可加 use_rviz:=true
+ros2 launch f1_mapping_bringup lidar_mapping.launch.py use_rtk:=false
 ```
 
 入口启动 Cartographer、栅格地图节点及雷达平面安装 TF；雷达驱动由项目内 [`f1_lidar_driver`](../f1_lidar_driver/README.md) 独立运行，默认由 `pavo2-scan.service` 管理。构建依赖会包含驱动，建图入口不会重复启动它。
-默认输出 `map -> odom -> base_link -> pavo2s_frame`，栅格分辨率为 0.05 m。
+默认输出 `map -> odom -> base_link -> pavo2s_frame`，默认栅格分辨率为 0.05 m。
 安装参数由 `config/lidar_planar.yaml` 提供；z/roll/pitch=0 是二维建模约定，
 实际雷达须基本水平，机器人运动须基本位于平面内。
-
-- [部署、输入检查、启动与保存地图](README_LIDAR.md)
-- [结合本包代码理解 Cartographer 建图原理](CARTOGRAPHER_PRINCIPLES.md)
-- [工作空间日常启动步骤](../../START_LIDAR.md)
 
 ## 参数
 
@@ -41,6 +62,38 @@ ros2 launch f1_mapping_bringup lidar_mapping.launch.py --show-args
 ## 无回波区域
 
 普通扫描 `/pavo2_scan` 中无效束不进入 Cartographer，原始 `/map` 保留真实岸线。仅 `water_mode:=outdoor` 另订阅 `/pavo2_scan/water`。完成岸边配准、固定解和航向有效时，连续两帧同方向原始无回波在指定半径内推定空闲。失效束、扫描缺失和已知占用背后不补画。真实回波从雷达安装位置沿射线更新实测空闲，重复接触记录为占用。独立 `/f1/water_map` 支持室外巡游。已保存的旧图保持原样。
+
+## 保存与重载
+
+室内外模式使用 App “保存快照”或“保存并结束”，确保写入模式和配套文件。
+
+同名文件必须一起保留。主地图为 `.pbstream`、`.yaml`、`.pgm`。室外额外保存 `.water.yaml`、`.water.pgm`、`.water.meta.json`，可另有 `.track.json` 记录实时航迹。主 YAML 记录模式。水域层使用同一次快照优化后的地理变换，单独记录原点、尺寸和观测参数。重载时检查几何、像素和地理参考。勿将不同快照拼成同一组。任务、定位和预览传入原地图路径。
+
+室外在 `/f1/water_map` 上区分未知、实测空闲、推定空闲、占用，栅格值依次为 -1、0、10、100，对应 PGM 像素 205、254、230、0。出现容量告警时先保存可用快照，再按更粗分辨率或分区重建。重新使用地图时按[定位步骤](../f1_localization/README.md#在-app-中重定位)初始化，然后[预览巡游](../f1_area_patrol/README.md)。
+
+### 纯雷达快照
+
+保持纯雷达建图运行，在 Nano 另一个加载相同环境的终端依次执行。下列手动导出只生成普通图，不能生成室外水域配套文件。
+
+```bash
+mkdir -p /home/nvidia/surface_ws/maps
+mapping_snapshot="/home/nvidia/surface_ws/maps/lidar_$(date +%Y%m%d_%H%M%S)"
+ros2 service call /write_state cartographer_ros_msgs/srv/WriteState \
+  "{filename: '${mapping_snapshot}.pbstream', include_unfinished_submaps: true}"
+ls -lh "${mapping_snapshot}.pbstream"
+```
+
+确认响应中的 `status.code` 为 `0`，且 `.pbstream` 文件存在、大小非零，再继续。
+保存路径由 Nano 上的 Cartographer 写入，因此这里使用 Nano 的绝对路径。
+此操作包含当前未完成的子图，不结束轨迹，保存后仍可继续建图。
+
+```bash
+ros2 run cartographer_ros cartographer_pbstream_to_ros_map \
+  -pbstream_filename "${mapping_snapshot}.pbstream" \
+  -map_filestem "${mapping_snapshot}" \
+  -resolution 0.05
+ls -lh "${mapping_snapshot}.pbstream" "${mapping_snapshot}.pgm" "${mapping_snapshot}.yaml"
+```
 
 ## RTK 位置融合
 
@@ -88,18 +141,6 @@ ros2 bag play wt102_survey --clock 100 --topics /pavo2_scan /pavo2_scan/water /f
 ```
 
 对比同一已知转角、回到起点时的朝向，以及往返岸线的重影宽度。现场接线、单独串口采集和测量类型见[WT102 驱动](../f1_wt102_driver/README.md)。
-
-## 更新旧安装
-
-旧版全量 IMU 联合入口和对应外参已经移除，当前 WT102 航向辅助通过标准建图入口启用。
-从旧版本更新时，源码同步必须传播删除；仅用 `scp -r` 覆盖会留下旧文件。
-使用 [部署说明](README_LIDAR.md) 中限定在本包目录内的 `rsync --delete`，
-并在构建前清理本包的旧 `build/`、`install/` 子目录。
-
-`f1_nano_bridge` 内部的 `nano_ros_bridge.imu` 仅提供原生 IMU 转换库，
-硬件桥直接从串口接收并发布遥测；纯雷达建图不需要启动硬件桥。
-Lua 中的 `imu_sampling_ratio` 是上游配置解析器必读字段，
-`TRAJECTORY_BUILDER_2D.use_imu_data = false` 才是禁用 IMU 输入的开关。
 
 ## 验证边界
 

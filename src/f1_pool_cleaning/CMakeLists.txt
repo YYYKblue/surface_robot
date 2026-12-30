@@ -8,7 +8,7 @@ install(PROGRAMS scripts/pool_controller scripts/pool_perception
   scripts/pool_localization scripts/map_profile
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
-install(FILES README.md DEPLOY_TEST_NANO.md MEASUREMENTS.md MIGRATION.md DESTINATION share/${PROJECT_NAME})
+install(FILES README.md DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(perception test/test_perception.py)

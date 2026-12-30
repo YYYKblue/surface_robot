@@ -1,21 +1,46 @@
 # f1_operator_gateway
 
-自动任务新增 `area_patrol`，使用 `/area_patrol/*` 并与沿边任务共用定位和任务互斥。受管与固定地图启动入口均支持 `patrol_config:=`。WebSocket 的 `task/set_lane_spacing` 接收 `request_id`、`task_type=area_patrol` 和 `spacing_m`。规划折线随轨迹通道传送，地图加载后生成完整固定航线，启动时从最近航点沿剩余航程较长的一侧执行，遥测提供所选面积 `reachable_m2`、水域裁切时排除的空闲面积 `skipped_m2`、`plan_id`、`lane_count`、`lanes_done`、`area_coverage`。使用步骤见[巡游说明](../f1_area_patrol/README.md)。
+水面网关通过 WebSocket（默认 8765）连接 Windows 操作台，处理手动控制、任务、初始位姿、遥测与地图会话。参见[建图](../f1_mapping_bringup/README.md)和[系统总览](../../README.md)。
 
-
-人工暂停续跑、取消及地图删除／卸载的接口和使用边界见[功能说明](../../docs/TASK_PAUSE_AND_MAP_MANAGEMENT.md)。
-
-2026-12-15 更新水域模式。Windows Qt App 的水面 Nano 侧 WebSocket 入口（默认 `:8765`）提供手动控制、任务操作、初始位姿、状态转发和受管地图操作。[水域建图与巡游](../../docs/WATER_MAPPING_AND_PATROL.md) · [架构导读](../../docs/ARCHITECTURE.md)
-
-**2026-11-16 部署状态：** 指定 Nano 已完成接口包、两种清洗控制器和网关的构建及 267 项隔离测试；重启后实时 hello 已确认 `cleaning_speed_v1`，见[部署验证](../../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md#2026-11-16-nano-部署验证)。当时无地图待机、F103 串口缺失且雷达无新鲜数据，未验证物理输出；该记录不代表之后硬件状态。Windows 使用更新后的源码命令行启动，本次没有生成 exe。
+巡游任务使用 `area_patrol`，使用 `/area_patrol/*` 并与沿边任务共用定位和任务互斥。受管与固定地图启动入口均支持 `patrol_config:=`。WebSocket 的 `task/set_lane_spacing` 接收 `request_id`、`task_type=area_patrol` 和 `spacing_m`。规划折线随轨迹通道传送，地图加载后生成完整固定航线，启动时从最近航点沿剩余航程较长的一侧执行，遥测提供所选面积 `reachable_m2`、水域裁切时排除的空闲面积 `skipped_m2`、`plan_id`、`lane_count`、`lanes_done`、`area_coverage`。使用步骤见[巡游说明](../f1_area_patrol/README.md)。
 
 同一 App 的水下箭头控制另连 [`under_control`](../../under_control/README.md)（默认 `:8766`），该服务自行管理 H7 会话及 USB 转 RS485，不经过本 ROS 网关或 `f1_nano_bridge`。本页的租约、地图、任务锁与 `manual_stop` 均属于水面链路；顶部“两台手动停止”由 App 分别向两个服务发送停止，不取消自动任务。水下服务由独立 `under-control.service` 托管，水面 launch 不会启动它。
 
 Windows App 的[网络 RTT 显示](../../operator_app/README.md#windows--nano-网络延迟)使用当前 WebSocket 的标准 Ping/Pong，由 `websockets` 自动响应，不进入 ROS 操作队列，不刷新手动输入看门狗或租约。无需为此升级或重启网关；显示的绿 <100 ms、黄 100–<250 ms、红 ≥250 ms 是 App 提示线，不是新增控制门控，也不表示 ROS/串口反馈就绪。
 
-### Robot A USB 摄像头 RTSP
+## Robot A USB 摄像头 RTSP
 
 Robot A 的独立 `robot-a-usb-camera.service` 以 `/dev/v4l/by-id/usb-Generic_USB_Camera_200901010001-video-index0` 为输入，通过 `rtsp://<Nano>:8554/usb` 提供 640×480、15 fps 的 H.264/TCP 视频。服务只在客户端连接时采集画面。Nano 部署时安装 GStreamer RTSP Server 和 H.264 编码插件，将 `deploy/robot-a-usb-camera.py` 安装到 `/usr/local/libexec/`，将 service 文件安装到 `/etc/systemd/system/`，再 `systemctl enable --now robot-a-usb-camera.service`。查看状态和日志使用 `systemctl status robot-a-usb-camera.service` 与 `journalctl -u robot-a-usb-camera.service`。
+
+## 水质采集
+
+四支探头的 A/B 并接在同一条 RS-485 总线上，Nano 接一个 USB 转换器。采集服务独占这个串口，依次读 pH、EC、余氯、浊度。水面网关订阅 `/f1/water_quality`，通过已有的 8765 WebSocket 把数据发到 Windows App 的「水质」页。开机后即可采集，无需加载地图。
+
+接线前核对探头铭牌和线色。此套设备棕线接电源正、黑线接负、黄或绿接 A、蓝接 B。各探头共用 4800 波特、8N1。替换探头时先单独接入，使用厂家工具核对并设置唯一地址，再并回总线。出厂地址可能均为 1，禁止在地址冲突的共线上改址。pH 与浊度布局相同，不能仅凭回包判断类型。
+
+[配置模板](config/water_quality.yaml)按 pH、EC、余氯、浊度依次使用 1、2、3、4。自动发现先被动监听空闲 CH340，排除主动输出的设备，再用功能码 03 读取地址寄存器 `0x07D0`。首次识别需至少两个不同地址正确应答。读数异常时核对站号、量程和电极常数。
+
+| 探头 | 读取寄存器 | 工程值 |
+| --- | --- | --- |
+| pH | 0、1 | pH 除以 100，温度为有符号值除以 10 |
+| EC | 0 至 3 | 本机 K=10，电导率取原值，单位 μS/cm。温度除以 10，盐度与 TDS 直接取 ppm |
+| 余氯 | 0 | 浓度除以 100，单位 mg/L |
+| 浊度 | 0、1 | 本机 1000 NTU 量程，测量寄存器原值除以 10，单位 NTU。温度为有符号值除以 10 |
+
+在 Nano 工作空间根目录加载[实机环境](../../DEPLOY_NANO.md#6-nano检查安装结果)。已部署设备保留原配置，修改后执行 `sudo systemctl restart f1-water-quality.service`。
+
+```bash
+sudo cp -n src/f1_operator_gateway/config/water_quality.yaml /etc/f1-water-quality.yaml
+sudoedit /etc/f1-water-quality.yaml
+```
+
+```bash
+sudo install -m 644 src/f1_operator_gateway/deploy/f1-water-quality.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now f1-water-quality.service
+export ROS_DOMAIN_ID=33 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ros2 topic echo /f1/water_quality
+```
 
 ## 构建
 
@@ -26,7 +51,7 @@ source /opt/ros/humble/setup.bash
 cd /home/nvidia/surface_ws
 CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1 \
   colcon build --base-paths src --executor sequential --packages-up-to f1_operator_gateway \
-  --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3 -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
+  --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3 -DAMENT_CMAKE_SYMLINK_INSTALL=OFF -DCMAKE_BUILD_TYPE=Release
 source install/local_setup.bash
 export ROS_DOMAIN_ID=33
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -45,7 +70,7 @@ ros2 launch f1_operator_gateway operator_system.launch.py \
 
 参数：`workspace_root` 必填绝对路径；`map_timezone` 默认 `Asia/Shanghai`；`mapping_resolution` 默认 `0.05` m；可配置 `scan_topic`、`publish_lidar_tf`、`bridge_config`、`rectangle_config`、`l_config`、`localization_config`。`maps/` 不能是符号链接。`workspace_root/maps/.operator-runtime.lock` 防止同工作空间重复运行管理实例。
 
-`rectangle_config`、`l_config` 未指定或为空时，分别加载 `f1_pool_cleaning/config/pool_cleaning.yaml`、`f1_l_cleaning/config/l_cleaning.yaml`（均从 ROS 选中的包安装目录解析）。受管入口在定位稳定后检查各任务配置。配置文件缺失或开放墙段过短时，仅对应功能显示不可用。`localization_config` 仍保留原有空值语义。标准清洗 YAML 中 `use_map_tf` 和 `require_localization_ready` 均为 `true`；运行时核查及本次故障原因见[部署排查](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
+`rectangle_config`、`l_config` 未指定或为空时，分别加载 `f1_pool_cleaning/config/pool_cleaning.yaml`、`f1_l_cleaning/config/l_cleaning.yaml`（均从 ROS 选中的包安装目录解析）。受管入口在定位稳定后检查各任务配置。配置文件缺失或开放墙段过短时，仅对应功能显示不可用。`localization_config` 仍保留原有空值语义。标准清洗 YAML 中 `use_map_tf` 和 `require_localization_ready` 均为 `true`；运行时核查见[部署排查](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
 
 Nano 的 `deploy/f1-operator.service` 在启动前通过 `wait-operator-clock.py --offline-after 20` 优先等待 NTP 同步；20 秒后仍未同步则检查离线本地时间，要求日期合理且重新连续稳定 5 秒。离线时间不保证日历准确，脚本不会设置系统时间，目标机应通过 RTC 或已有持久化恢复机制建立时间。时间持续不稳定或日期无效时仍等待，可用 `journalctl -u f1-operator.service -f` 查看原因。运行中时间故障先撤销控制并尽力发送中性输出，再关闭桥接，以退出码 75 触发整个受管 launch 退出；systemd 重新检查时间后恢复为无地图待机，不恢复任务。600 秒内最多启动 5 次，超过限额后需排除故障再 reset-failed/start。服务模板开启串口及运动许可；直接 launch 没有启动检查和 systemd 自动恢复。详见[部署说明](../../DEPLOY_NANO.md#app-建图选图与开机服务)。
 
@@ -210,7 +235,7 @@ CTRL/ACK 的累计年龄会加上 `max(ROS 当前时间−桥状态源时间戳,
 
 `reply` 回传 `request_id`、`success`、`message`，可能带 `pending=true`（尚未确认）。网关缓存每客户端最近的请求结果，重复编号不重复执行；App 不自动重试操作。
 
-`telemetry` 默认 10 Hz，包含 `state/pose/tasks/localization/active_tasks/task_busy/operation_pending/can_set_initial_pose/active_client/stream`。`tasks` 分别保存 `rectangle/l` 的状态、新鲜度和启动条件。2026-11-09 起不再上报 scan、expected_track、旧版重复 task、任务内重复 localization_snapshot、actual_track 和每帧诊断历史。ROS 雷达、控制器的目标计算与覆盖判据不受显示裁剪影响。
+`telemetry` 默认 10 Hz，包含 `state/pose/tasks/localization/active_tasks/task_busy/operation_pending/can_set_initial_pose/active_client/stream`。`tasks` 分别保存 `rectangle/l/area_patrol` 的状态、新鲜度和启动条件。核心遥测不包含 scan、expected_track、旧版重复 task、任务内重复 localization_snapshot、actual_track 和每帧诊断历史。ROS 雷达、控制器的目标计算与覆盖判据不受显示裁剪影响。
 
 `stream` 提供网关 session、递增 sequence、generated_unix、generated_monotonic、server_queue_ms、tick_gap_ms、control_age_ms 及 transport 队列统计。单调时钟只在本机计算间隔，不能与 Windows 单调时钟直接相减。App 用真实收包时刻、GUI 等待时间及 server_queue_ms 判断遥测新鲜度；网络传输时延仍需单独测量。hello 的 session_id 和 tracks 的 session_id 均是网关会话，与 runtime.session_id 的建图/定位会话不同。
 
@@ -218,7 +243,7 @@ CTRL/ACK 的累计年龄会加上 `max(ROS 当前时间−桥状态源时间戳,
 
 每客户端仅有一个发送任务，telemetry/tracks/map 各一份最新待发消息，在途消息最多一份；操作回复、hello、diagnostics 使用上限 32 的可靠 FIFO。可靠消息优先，核心遥测与轨迹/地图公平交替；溢出或单次发送超过 2 秒明确关闭连接，防止无限累积。跨线程唤醒也合并。新协议需同步升级 Windows App；`compact_stream_v1/indexed8_map` 标识这组能力，旧 App 无法完整显示压缩地图和独立轨迹。
 
-## 轨迹与距离遥测（2026-10-31）
+## 轨迹与距离遥测
 
 `hello.capabilities` 包含 `task_stop`、`task_resume`、`task_tracks`。`pause` 保留人工暂停断点；`resume` 延续同一 run_id，通过恢复序号及新鲜状态确认结果。旧 `stop` 与 `cancel` 均取消任务、清除断点；显式 start 创建新 run_id。开始服务尚未返回时的停止也参与既有串行操作机制。
 
@@ -242,51 +267,3 @@ colcon test-result --verbose
 ```
 
 网关测试包括协议、异步启动交接、过期状态、重复请求、初始位姿，以及真实 WebSocket 到模拟 ROS 服务的集成测试；不会连接硬件。Windows 现场仍需验收坐标方向、Wi-Fi 断连、硬件停止及真实清洗效果。
-
-上述 DDS 文件**仅用于本机测试**，使用 localhost 单播与 1200 字节报文/1024 字节分片，不用于连接 Nano。当前开发环境曾出现“能发现节点，但接收不到清洗状态”：独立字符串测试中 10/1000 字节消息正常，3000/10000 字节消息丢失；使用此配置后四种大小均可接收。实机终端不要继承这份测试配置。
-
-### 历史验证记录（2026-10-30）
-
-以下分节为各次修改当时的记录，不是本轮文档核对重新执行的结果；七包记录早于雷达驱动纳入工作空间，当前网关依赖构建覆盖九包，包含 GNSS 融合所用的 RTK 驱动。测试数也受每次选择的包和用例范围影响，不应相加作为当前总量。
-
-- `colcon build --packages-up-to f1_operator_gateway`：七个包构建成功。
-- 四个受影响 ROS 包通过 CTest：定位 30、矩形清洗 193、L 清洗 22、网关 37 个 pytest 用例，共 282 个，零失败；使用上述仅限本机的 DDS 配置。
-- Qt 无显示环境测试 6 个通过，覆盖旋转地图坐标转换、初始朝向拖拽、命令队列、定位门控、完成展示及遥测过期。
-- 本地真实地图 `lidar_20261026_170703.pbstream` 的完整组合启动检查通过：一套 Cartographer/定位、一套 bridge、L 任务和网关；地图尺寸 1054×863，WebSocket 初始位姿经真实定位服务接受。没有扫描输入时定位始终未就绪，开始条件保持关闭；所有硬件输出禁用，退出正常。
-- 未进行 Windows 原生打包、跨机 Wi-Fi 或实船验收；本地真实地图检查不证明定位精度和实际清洗效果。
-
-### 轨迹与停止扩展验证（2026-10-31）
-
-- 三个受影响包构建成功；矩形清洗 199、L 清洗 23、网关 45 个 pytest 用例经 CTest 全部通过，共 267 个，无失败/跳过。
-- Qt 无显示环境 9 个用例通过，分别覆盖 L/矩形轨迹与完成流程、停止/取消、墙距失效和断线历史保留；人工检查模拟界面中的图层与按钮布局。
-- 网关集成测试覆盖 WebSocket → ROS 服务的新任务启动、停止、取消与状态回传。本机缺少 WebSocket 依赖时曾导致集成测试启动失败，补充到 `/tmp/f1-operator-deps` 并设置 PYTHONPATH 后重跑通过；部署依赖仍由 package.xml/requirements.txt 声明。
-- 使用前述 localhost DDS 配置，不连接实船。未进行 Windows 原生打包或现场运动/测距验收。
-
-
-### App 建图与选图验证（2026-10-31）
-
-- 七个 ROS 包构建成功。受影响四包的 pytest 用例：定位 30、矩形清洗 199、L 清洗 23、网关 66，共 318 个，通过且无跳过。此统计只包含本次受影响包，不包含工作空间其他包的历史测试结果。
-- 网关新增路径/名称校验、重名保护、快照恢复、去重、模式互斥、保存失败保留会话、写入超时待确认测试。
-- 真实 Cartographer 集成使用旋转雷达的合成扫描，验证 WebSocket 开始建图、断线保留会话、中文名称三件套保存、重新加载定位地图、重新进入建图再放弃退出。测试不连接硬件，使用 localhost DDS 与隔离域。
-- Qt 共 11 个用例，覆盖建图/保存/列表/选图/独立预览、文字输入不触发驾驶、断线重连不重放旧命令及已有清洗流程。Linux offscreen 检查界面布局。
-- 未进行 Windows 原生打包或实船建图精度、Wi-Fi 延迟与运动验收。首次实机部署需要同步 App 与 Nano 后端，并使用新的受管入口。
-- 修改完成后尝试检查 Nano 雷达：`192.168.1.188:22` 重试后可连通，但 `nvidia` 的现有 SSH 认证失败；未读取目标机服务配置或扫描数据，也未修改/重启目标机服务。雷达开机自启与实时扫描状态仍待可用登录方式后核验。
-
-### 控制器配置加载修复验证（2026-11-09）
-
-本次修复对应源码 `9db6798`。修复前已在 Nano 确认 `/l_controller` 的 `use_map_tf=false`、`require_localization_ready=false`，启动日志提示参数文件 `.` 无效；本地用真实嵌套 launch 上下文复现了空参数覆盖默认配置路径的问题。
-
-- 新增 `test/test_launch_config.py` 并注册到 CMake 测试：本地 8 项通过，覆盖受管/直接组合入口、默认 YAML、TF 与定位就绪参数、自定义 YAML 保留、缺失路径和目录拒绝。用修复前代码运行同组测试为 5 失败、3 通过。该组只解析 launch 和参数，不启动 ROS 节点或硬件。
-- 本地既有 `test/test_bringup.py` 两项集成测试通过，使用隔离域和 localhost DDS，硬件输出关闭。开发机缺少的 `websockets` 从 Nano 复制到 `/tmp/nano-launch-config-repair/test-deps` 后通过 `PYTHONPATH` 使用，未修改系统 Python。Nano 同样运行新增配置测试，8 项通过。这些是修复时的结果，本轮文档更新未重复运行。
-- 已备份并同步启动修复、测试注册和测试文件到 `/home/nvidia/surface_ws`。修复部署备份为 `backups/launch-config-fix-20261109-519932b1/`，包含变更清单及 `validation_before.json`、`validation_after.json`、`final_parameters.json`。
-- 在任务空闲、桥无控制者且输出中性时，通过网关重新加载同一张 `20261108_190209` 地图，并恢复重载前的实时初始位姿；主服务和串口桥未重启。两个控制器实际加载了各自 YAML，`use_map_tf=true`、`require_localization_ready=true`、`pose_source=tf`；矩形 39 项、开放任务 41 项 YAML 参数核对一致，仅 `output_enabled` 按服务配置显式覆盖。
-- 重载后连续 31 帧遥测（超过 3 秒）中，两任务均为 `IDLE`、`can_start=true`、`start_blockers=[]`，定位就绪。该次运行日志为 `log/operator_runtime/f16b7ba7c78149fc955fc446d04889c9.log`，未再出现参数文件路径警告。验证过程未发送清洗启动或运动指令。
-- 修复后操作者反馈“目前测试正常”。该反馈确认现场使用恢复正常；未提供具体任务次数、全程轨迹或覆盖报告，不据此扩展为完整清洗、换边及避障验收。
-
-复查启动配置解析可在已构建并加载 ROS 环境的工作空间执行：
-
-```bash
-python3 -m pytest -q src/f1_operator_gateway/test/test_launch_config.py
-```
-
-同日文档同步前再次只读核查，现场已切换到地图 `1109new`、会话 `d0d98cc294e546868600eccb7fd3e883`。该地图只支持矩形任务，矩形控制器两个定位参数均为 `true`，定位就绪，连续 10 帧遥测中矩形任务为 `CANCELLED` 且 `can_start=true`。开放任务未运行的原因是地图没有有效开放墙链，不是配置故障复发；此次同步保留该现场会话，不为重现旧验证而重新加载地图。

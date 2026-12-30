@@ -1,32 +1,35 @@
 # f1_pool_cleaning：泳池沿边清洗
 
-人工暂停续跑、取消及地图删除／卸载的接口和使用边界见[功能说明](../../docs/TASK_PAUSE_AND_MAP_MANAGEMENT.md)。
+矩形任务按顺时针方向清洗四条边，使用[固定地图定位](../f1_localization/README.md)。[开放墙链](../f1_l_cleaning/README.md)复用本包的墙感知与控制器。部署见 [Nano 指南](../../DEPLOY_NANO.md)。
 
-清洗速度与部署说明更新：2026-11-16；设备说明基线为 2026-11-11，配置加载修复基线为 `9db6798`。本页说明矩形四边任务及共享清洗实现；开放多段直墙任务由 [`f1_l_cleaning`](../f1_l_cleaning/README.md) 配置和适配，使用 `/l_cleaning/*` 接口。
+## 船体与刷头
 
-2026-11-16 已完成 Nano 数值清洗速度部署：四个相关包编译成功、267 项隔离测试通过，网关实时能力已确认。部署时串口和雷达未就绪，没有验证实机推进效果，详见[部署验证记录](../../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md#2026-11-16-nano-部署验证)。
+以下尺寸来自现场测量。以船体中心在雷达平面的投影为 `base_link`，x 向前，y 向左。调整安装位置后核对[感知参数](config/perception.yaml)和[控制参数](config/pool_cleaning.yaml)。
 
-2026-11-11：实机已换装 **PAVO2-LS-50HC（360°）**。用户提供的 200 帧扫描检查显示约 50.35 Hz、4500 点/帧、359.92° 首尾跨度、0.08°/点，`issues=[]`；用户另行反馈建图、定位和矩形清洗任务效果良好，并确认安装外参未改变，仍为 `x=-0.2143195 m、y=0、yaw=π`。扫描样本与现场反馈分别记录于[实机测量记录](MEASUREMENTS.md#2026-11-11-全圆雷达换装)。全圆扫描的实际可见性仍取决于安装遮挡和有效回波；此次换装未新增清洗避障逻辑。
+| 项目 | 尺寸或约定 |
+|---|---|
+| 船体外接矩形 | 长 0.50 m，宽 0.45 m |
+| PAVO2-LS-50HC | x = −0.2143195 m，y = 0，yaw = π |
+| 左刷未压缩接触点 | x = 0.10 m，y = 0.33 m |
+| 刷盘与刷毛 | 圆盘直径 0.10 m，刷毛约 0.03 m，控制使用接触点 |
+| 压缩量 | 目标 0.01 m，上限 0.02 m，实际接触和刚性间距需现场核验 |
+| 第五推进器 | 船体中心横向侧推，控制约定正向左、负向右，换线或换板后需复核方向 |
 
-2026-11-08：共享换边增加左转分支：前行出墙端 → 左移至下一边入口 → 左转 → 重新关联墙；原右转动作不变。多段墙链提取见 `open_route.py`，本次未增加相邻转角或船体空间检查。
+## 起始边与定位
 
-2026-10-30：定位实现、Lua/RViz 配置及定位单元测试迁至 [`f1_localization`](../f1_localization/README.md)。本包保留定位状态消费与停机门控，原定位 launch/脚本仅做兼容转发；矩形与大 L 的 bringup 直接启动新包。
-
-2026-10-31：启动改为 `start_policy=left_ray`：从已定位船体中心沿 +y 发射射线，选第一条命中的有限墙段；命中公共角点时选择与船头 +x 的规定清洗方向夹角较小的墙。锁定墙和船中心最近投影点后，关刷使用旋转、前进/后退和左右平移进入旧版合理起始范围，再交给原沿墙控制。没有路径搜索、栅格足迹或雷达碰撞门控；此阶段不绕障。保留定位、位姿新鲜度、控制租约和停止/取消。矩形顺时针清洗后仅补齐起始边前段；L 形只清洗本次剩余路线，到终点停，不返回、不补洗。
+默认采用 `start_policy=left_ray`：从已定位船体中心沿 +y 发射射线，选第一条命中的有限墙段；命中公共角点时选择与船头 +x 的规定清洗方向夹角较小的墙。锁定墙和船中心最近投影点后，关刷使用旋转、前进/后退和左右平移进入旧版合理起始范围，再交给原沿墙控制。没有路径搜索、栅格足迹或雷达碰撞门控；此阶段不绕障。保留定位、位姿新鲜度、控制租约和停止/取消。矩形顺时针清洗后仅补齐起始边前段；L 形只清洗本次剩余路线，到终点停，不返回、不补洗。
 
 定位管理器收到合格初始位姿后，通过 Cartographer `/start_trajectory` 创建固定地图定位轨迹。操作者在 App 或 RViz2 提交船中心及其朝向。启动入口运行栅格地图节点发布 `/map`，管理器检查轨迹状态、`map → base_link` TF 新鲜度、地图边界、雷达有效率和扫描/地图重合，并在稳定窗口后发布 `/pool_cleaning/localization_status` 的 `LOCALIZATION_READY`。边选择、靠墙和入口调整、自动换边、四边编排和按边覆盖记录已接入当前包。实船清洁效果、地图误差和现场重复证据按开发验收文档归档。
 
 Windows App 现已支持任务类型选择、初始位姿发布、启动条件和完成结果。推荐使用[网关组合入口](../f1_operator_gateway/README.md)；自动任务状态新增 `task_type/map_id/stamp_ns/run_id/completed_at_ns/can_start/start_blockers`。定位接口可通过控制器 `localization_status_topic` 指向共享管理器。人工暂停后可显式 resume 续跑，故障停机需取消再重启；完成后可直接开始新任务。
 
-完整状态机和 ROS 数据流见[沿墙清洗流程图](../../docs/pool_cleaning/WALL_CLEANING_FLOW.md)。
-
-当前执行器参数：滚刷 50%，沿墙及起始点接近阶段第五电机双向推力 ±50%，滚刷角度门控 ±10°，四主电机从偏角超过 ±3° 就开始纠偏，开刷与纠偏可以同时进行。中心墙距 32–36 cm 时第五路关闭并允许滚刷工作；超出该区间时先侧推调整。右转换边时滚刷关闭，`REVERSE` 与向右侧推 50% 同时持续 0.5 s。
+## 沿墙输出与调速
 
 第五电推参数 `side_percent=50.0` 用于沿墙调距、起始点接近侧移和左转换边侧移；`transfer_side_percent=50.0` 独立控制换边时的右侧推。启停条件和侧推方向保持原逻辑，墙距在 32–36 cm 时第五路关闭。
 
 默认沿墙清洗前向推进依靠 50% 滚刷，四主电机负责航向纠偏：偏角在 ±3° 内时主电机中位，超过 ±3° 时以 LEFT/RIGHT 25% 输出、BOTH 纠偏。任务开始前可通过下述“清洗速度”设置前进辅助力度。25% 是 v3 主电机 PWM 输出百分比，不是实测船速；对应中位偏移 100 μs，旧 25 档为 125 μs。带地图任务在墙距超出 32–36 cm 时关闭滚刷；旧单边入口保留原先只按角度开刷的规则。船中心距墙端 0.4 m 时按原规则停车换边。起点接近阶段的前后移动及换边动作保持原逻辑。
 
-**清洗速度（2026-11-16）**：Windows App 提供 0–100 整数滑条和数值框，默认 0。控制器保存原始设置值，并按 `(value + 1) // 2` 映射为四主电机 0–50 的前进辅助输出；例如 App 50 对应原提速输出 25，App 75 对应 38，App 100 对应 50。数值表示 PWM 输出幅度，不是实测船速；0 关闭前进辅助，滚刷推进和主电机纠偏继续按原规则工作。纠偏、起点靠近和换边仍使用原有 25 输出。
+**清洗速度**：Windows App 提供 0–100 整数滑条和数值框，默认 0。控制器保存原始设置值，并按 `(value + 1) // 2` 映射为四主电机 0–50 的前进辅助输出；例如 App 50 对应原提速输出 25，App 75 对应 38，App 100 对应 50。数值表示 PWM 输出幅度，不是实测船速；0 关闭前进辅助，滚刷推进和主电机纠偏继续按原规则工作。纠偏、起点靠近和换边仍使用原有 25 输出。
 
 矩形与开放任务各自保存当前控制器会话中的原始设置。仅 `IDLE/CANCELLED/STOPPED/COMPLETE` 接受设置，运行、获取租约和 `PAUSED` 均拒绝；暂停期间不能修改，需先取消。取消/完成后可以为下一次任务修改，控制器重启或重新加载地图时恢复 0。
 
@@ -44,11 +47,7 @@ ros2 service call /pool_cleaning/set_cleaning_speed f1_interfaces/srv/SetCleanin
 
 开放任务使用 `/l_cleaning/set_cleaning_speed`。状态提供原始值 `cleaning_speed`、映射值 `forward_boost_percent`，以及 `forward_boost_enabled/active/reason/editable/cutoff_m/cutoff_reached`（后六项均带 `forward_boost_` 前缀）；`active` 表示当前有效控制命令中的前进辅助，不是实测推力反馈。预览模式仍不驱动硬件。App 等待服务成功及后续原始值和映射值匹配的新鲜状态后才完成设置，不自动重发；断线重连读取原始值，避免取整造成滑条位置变化。
 
-旧 `/pool_cleaning/set_forward_boost` 与 `/l_cleaning/set_forward_boost` 的 `std_srvs/srv/SetBool` 接口保留兼容：`true` 设置原始值 50（输出 25），`false` 设置 0。新 App 使用数值接口；旧控制器不支持时禁用滑条并提示升级，不静默回退到固定 25。
-
-大偏角丢墙修复：本任务的墙线识别范围从约 ±34.4° 扩大到 ±70°，相邻有效观测的角度变化容差从约 11.5° 调整为 30°。这是感知识别范围，滚刷门控仍为 ±10°。运行中收到新鲜但未拟合到墙的扫描时进入 `WAIT_WALL`，全部输出关闭，保持任务与租约，最多等待 1.5 秒；墙线恢复后自动继续纠偏或刷洗。超过等待时间进入 `PAUSED`。带地图任务初次 start 要求定位和位姿就绪，进入起始范围后重新获取有效墙线；无地图的旧沿墙入口仍需有效墙线。
-
-反向纠偏复现修复（原 280° 雷达场景）：当时船头盲区内转向会缩短可见左墙段，本任务拟合所需最短墙段从 0.50 m 调整为 0.30 m，其他点数、残差与内点比例条件保留。墙线关联有效期从 1 秒延长至 2 秒，长于本任务 1.5 秒的丢墙恢复窗口，避免等待期间丢弃墙身份、把后方短墙当成左墙并发出相反转向。换装全圆雷达后上述参数继续沿用。详见 [代码复现分析](../../docs/single_side_trial/HEADING_FEEDBACK_20261023.md)。
+墙线识别允许约 ±70° 偏角，最短拟合墙段 0.30 m。墙线关联保留 2 s，覆盖 1.5 s 的丢墙恢复窗口，减少把后方短墙误当成左墙的情况。滚刷和纠偏使用下表的独立门限。
 
 | 条件 | 输出 |
 |---|---|
@@ -92,8 +91,6 @@ ros2 service call /pool_cleaning/set_cleaning_speed f1_interfaces/srv/SetCleanin
 
 ## 包内职责与接口
 
-当前本包执行矩形四条地图边，提供边选择、靠墙/入口调整、沿边控制、自动换边、按边覆盖区间记录和一周结束状态报告。凸多边形与凹多边形仍按[开发与验收文档](../../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md)中的后续阶段执行。
-
 - `perception.py` / `perception_node.py`：墙线拟合、关联和空间观测；`perception_config.py` 只含感知与几何参数。
 - `geometry.py`：矩形/有序边界、顺时针左墙边段、投影和边选择。
 - `mission.py` / `config.py`：边段状态机、靠墙/入口调整、端点停止、左右换边动作和共享控制参数。
@@ -122,10 +119,6 @@ ros2 service call /pool_cleaning/set_cleaning_speed f1_interfaces/srv/SetCleanin
 | `set_edge` | `f1_interfaces/SetEdge`，显式指定当前地图边 |
 | `edge_target` | `f1_interfaces/EdgeTarget`，地图位姿生成的目标墙上下文 |
 
-`f1_interfaces`、`f1_nano_bridge`、`f1_mapping_bringup` 继续独立。
-旧包升级须先按 [迁移说明](MIGRATION.md) 清理旧源码/安装产物并更新自定义参数文件中的节点名。
-实测尺寸与历史雷达视场记录见 [MEASUREMENTS.md](MEASUREMENTS.md)。
-
 ## 配置加载与启动预检
 
 标准地图自动任务中，`/pool_controller` 与 `/l_controller` 均应使用 `use_map_tf=true`、`require_localization_ready=true`，按 `map_frame=map`、`base_frame=base_link` 读取 TF，状态中的 `pose_source` 应为 `tf`。两包默认 YAML 都配置了这两个开关；矩形 `pool_cleaning.launch.py` 还以默认值为 `true` 的同名 launch 参数显式传入，开放入口则依赖其 YAML。
@@ -142,7 +135,7 @@ ros2 service call /pool_cleaning/set_cleaning_speed f1_interfaces/srv/SetCleanin
 
 带地图自动任务的启动预检不要求有效左墙观测；到达起始范围后才获取墙线。`can_start=true` 表示当前预检通过，实际 `start` 仍会再次预检，并选择起始墙、校验有效起始区间，实际输出还需成功获取租约。矩形与开放路线的候选墙不同，所以预检通过不保证实际启动请求一定成功。
 
-若标准地图任务显示 `pose_source=map_pose`，应先核对配置是否加载及对应 `map_pose` 话题是否有发布者；这与已经选择 TF、但位姿数据过期是不同问题。排查命令、此次配置漏加载故障原因与验证记录见[定位正常但开放任务不能启动](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
+若标准地图任务显示 `pose_source=map_pose`，应先核对配置是否加载及对应 `map_pose` 话题是否有发布者；这与已经选择 TF、但位姿数据过期是不同问题。排查步骤见[定位正常但开放任务不能启动](../../DEPLOY_NANO.md#定位正常但开放任务不能启动)。
 
 ## 构建与离线验证
 
@@ -161,14 +154,12 @@ colcon test-result --verbose
 
 演示和测试使用合成反馈、localhost DDS 和模拟 bridge，不连接串口或实机。
 
-阶段 4 本地验证重点：四条边的边界几何、目标墙关联、40 cm 端点停车、0.5 s 后退右推、±20° 粗略右转反馈、三次换边、`completed_edges` 和按边覆盖区间。实船仍必须记录无刷动作、四边轨迹、刷头接触和未覆盖区间；本地回放不能替代清洁效果证据。具体分项与复测说明见[开发与验收文档](../../docs/pool_cleaning/DEVELOPMENT_AND_ACCEPTANCE.md)。
+实船验收先检查预览、位姿、墙线关联和端点停车，再分段核对无刷动作、换边方向与停止反馈。记录四边实船轨迹、刷头接触、覆盖缺口及故障原因。单独出现 `COMPLETE` 无法证明刷洗效果。
 
 ## 启动
 
-Nano 源码同步和完整用法见 [下水测试步骤](DEPLOY_TEST_NANO.md)。现在支持统一启动：
-
 `map:=` 是本包唯一的地图输入：池尺寸、朝向、四边边界和定位门限都由它推导，
-换池子只换这一个路径。地图不是单一封闭池、或推导失败时启动直接报错，
+示例地图不随 Git 分发，使用时换成现场地图的绝对路径。地图不是单一封闭池、或推导失败时启动直接报错，
 不会退回任何内置矩形。离线检查某张地图：
 
 ```bash
@@ -193,12 +184,16 @@ ros2 service call /pool_cleaning/set_edge f1_interfaces/srv/SetEdge '{edge_id: e
 
 可在控制器 YAML 中设置 `approach_along_tolerance_m`、`approach_heading_tolerance_rad`、`approach_arrival_hold_sec`、`approach_corner_tolerance_m`、`approach_coverage_overlap_m`、`approach_coverage_tolerance_m`。原 `navigation_*` 参数不再用于任务执行。
 
+### Nano 独立实机入口
+
+**快捷脚本默认开启硬件输出许可**，使用前确认受管入口已停止、方向和停止反馈已核验。设置 `MAP` 为现场地图的绝对路径。先执行 bringup 和 status，完成下方初始定位并核对状态后再单独执行 start。
+
 ```bash
 # Nano 终端 A：自动加载环境，启动冻结地图、定位管理器、bridge、感知和清洗控制器。
 bash ~/surface_ws/src/f1_pool_cleaning/scripts/pool_nano
 # Nano 终端 B：查看定位/墙线状态，然后手动开始任务。
 bash ~/surface_ws/src/f1_pool_cleaning/scripts/pool_nano status
-bash ~/surface_ws/src/f1_pool_cleaning/scripts/pool_nano start
+# 就绪后单独执行 bash ~/surface_ws/src/f1_pool_cleaning/scripts/pool_nano start
 ```
 
 统一入口保持任务 `IDLE`，不会在没有初始位姿时创建新的定位轨迹，也不会自动开始清洗。启动时可加 `start_rviz:=true` 自动打开保存的 RViz2 配置：
@@ -216,37 +211,28 @@ ros2 topic echo /pool_cleaning/status
 ros2 topic echo /pool_cleaning/command_preview
 ```
 
-没有 `LOCALIZATION_READY` 时 `/pool_cleaning/start` 会拒绝申请任务租约；定位跳变、TF/雷达过期或轨迹结束会关闭输出并使任务进入 `PAUSED`。定位恢复后不会自动恢复旧任务，必须检查原因、调用 `cancel`，再次在 RViz2 标定后再 `start`。
+### 任务操作
 
-实机使用同一个入口，显式开启输出，再启动任务：
+实机需要 bridge 串口、运动与第五路许可。一次选择一个服务调用，例如人工暂停后先检查 `can_resume` 再继续。故障暂停需按原因恢复并重新启动。
 
 ```bash
-ros2 launch f1_pool_cleaning pool_cleaning.launch.py \
-  map:=/home/nvidia/surface_ws/maps/lidar_20261021_145054.pbstream output_enabled:=true
-# 另一终端：
-ros2 service call /pool_cleaning/start std_srvs/srv/Trigger '{}'
-# 暂停、停止或取消：
 ros2 service call /pool_cleaning/pause std_srvs/srv/Trigger '{}'
-ros2 service call /pool_cleaning/stop std_srvs/srv/Trigger '{}'
+ros2 service call /pool_cleaning/resume std_srvs/srv/Trigger '{}'
 ros2 service call /pool_cleaning/cancel std_srvs/srv/Trigger '{}'
 ```
 
-实机需要已有 bridge 的串口/运动许可、主电机方向确认和 `allow_fifth_thruster=true`。`mode=BOTH` 由固件混控四个主电机；沿墙默认滚刷推进，也可按上述规则开启主电机提速，LEFT/RIGHT 纠偏优先。换边 `MOVE_INWARD` 阶段会发送主电机 REVERSE 并同时向右侧推 0.5 s。保持第五路既有“正号向左”的映射。
-
 Qt App 经网关分别连接矩形与 L 的任务接口。顶部“停止手动输出”及断线只影响网关手动会话；自动任务使用任务面板的停止、取消或暂停，详见[网关控制说明](../f1_operator_gateway/README.md)。
 
-状态前部新增 `left_wall_distance_cm`：船中心到左墙的垂直距离，单位厘米，保留 1 位小数，例如 `34.0`。原 `wall_distance_m` 米制字段继续提供相同距离；墙线无效时这两个字段均为 `null`，不把占位值 0 当作实际距离。
+状态中的 `left_wall_distance_cm` 表示船中心到左墙的垂直距离，单位厘米，保留 1 位小数，例如 `34.0`。原 `wall_distance_m` 米制字段继续提供相同距离；墙线无效时这两个字段均为 `null`，不把占位值 0 当作实际距离。
 
 状态还包含 `wall_angle_deg`、`wall_valid`、`wall_reason`、`heading_band_deg`、`map_front_clearance_m`、刷盘/侧推请求及租约状态；`localization_ready`、`localization_state`、`localization_reason` 来自定位管理器。`wall_reason` 保留感知的拒绝原因，持续丢墙暂停时 `reason` 也会带出该原因。查看单条完整状态：`ros2 topic echo /pool_cleaning/status --once --full-length`。预览 token 始终为空。`STOPPED` 只表示输出已关闭，不代表船体已经停稳。
 
-阶段 4 状态还包含 `current_edge_id`、`transfer_next_edge`、`completed_edges`、`edge_progress_m`、`edge_entry_m`、`edge_stop_m`、`cleaned_intervals` 和按边覆盖记录。本次路线执行结束后 `phase=COMPLETE`；`executed_edge_ids` 表示执行过的边，`completed_edges` 仅包含覆盖记录满足要求区间的边，`coverage_complete` 独立报告覆盖结果。覆盖区间的统计基准是 `left_brush_contact_centerline`，表示左侧滚刷接触中心线的连续轨迹；它用于核对一周任务的边段覆盖，不能单独等同于池底面积覆盖率。
+状态还包含 `current_edge_id`、`transfer_next_edge`、`completed_edges`、`edge_progress_m`、`edge_entry_m`、`edge_stop_m`、`cleaned_intervals` 和按边覆盖记录。本次路线执行结束后 `phase=COMPLETE`；`executed_edge_ids` 表示执行过的边，`completed_edges` 仅包含覆盖记录满足要求区间的边，`coverage_complete` 独立报告覆盖结果。覆盖区间的统计基准是 `left_brush_contact_centerline`，表示左侧滚刷接触中心线的连续轨迹；它用于核对一周任务的边段覆盖，不能单独等同于池底面积覆盖率。
 
-请使用本包更新后的默认配置。历史诊断目录中的 `rectangle_current_side.yaml` 仍保存当时的 ±3°、8 秒限制，不是本版测试参数。
-
-## App 轨迹、停止与墙距扩展（2026-10-31）
+## 轨迹与停止
 
 `/pool_cleaning/pause` 保留人工暂停断点，`resume` 检查通过后延续同一个 run_id。`/pool_cleaning/stop`（Trigger）为 `cancel` 的兼容别名，关闭全部任务输出、释放租约、清除当前边关联及断点；再次 start 重置进度并生成新 run_id。
 
-ROS 状态 JSON 的 `expected_track` 提供 map 坐标系的 `cleaning_segments` 和 `start_region`（参考点及到达范围四边形）；`navigation_path` 保留为空数组。目标线起点由接触起点减去 `brush_x_m` 换算，终点直接取 `墙长 - front_stop_m`；两端均向水侧偏移 `wall_target_m`。默认目标墙距 33 cm、开刷范围 32–36 cm、船中心距墙端 40 cm 停车。各边独立，开放墙链只包含本次后续任务段。`expected_track` 保留 `basis=boat_center_stop` 及距离参数用于 ROS 诊断；2026-11-09 起网关不再向 App 转发，画布仅显示实际轨迹。启动前后均使用相同停车终点；覆盖统计仍使用刷头接触区间，不以目标线代替覆盖判定。
+ROS 状态 JSON 的 `expected_track` 提供 map 坐标系的 `cleaning_segments` 和 `start_region`（参考点及到达范围四边形）；`navigation_path` 保留为空数组。目标线起点由接触起点减去 `brush_x_m` 换算，终点直接取 `墙长 - front_stop_m`；两端均向水侧偏移 `wall_target_m`。默认目标墙距 33 cm、开刷范围 32–36 cm、船中心距墙端 40 cm 停车。各边独立，开放墙链只包含本次后续任务段。`expected_track` 保留 `basis=boat_center_stop` 及距离参数用于 ROS 诊断；网关不向 App 转发，画布仅显示实际轨迹。启动前后均使用相同停车终点；覆盖统计仍使用刷头接触区间，不以目标线代替覆盖判定。
 
 `center_wall_distance_m` 使用左墙观测的垂直距离，并同时检查源时间与接收时间是否小于 wall_max_age_sec；无效/过期时为 null。兼容字段 wall_distance_m、left_wall_distance_cm 使用同样有效性条件，wall_valid 不再对过期观测保持 true。历史轨迹由网关采集，详见[App 操作说明](../../operator_app/README.md)。

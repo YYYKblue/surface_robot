@@ -125,19 +125,6 @@ ros2 launch f1_rtk_driver rtk.launch.py
 
 `Heading`、`RtkStatus`、`RawSentence` 的类型名前缀已由 `f1_rtk_driver/msg/` 迁至 `f1_interfaces/msg/`。外部 ROS 订阅者需更新类型并重新启动，编译型订阅者还需重建。旧 rosbag 的这三种类型仍带原包名，可在旧环境中回放，或转换类型后供新订阅者使用。主天线位置话题沿用 `sensor_msgs/msg/NavSatFix`。
 
-项目默认使用 colcon 隔离安装。首次升级有旧类型的 PC 或 Nano 工作空间时，在工作区根目录将旧驱动的生成目录移出，再执行对应平台的构建命令。这样 ROS 接口索引会与当前源码一致。
-
-```bash
-if [ -f install/f1_rtk_driver/share/ament_index/resource_index/rosidl_interfaces/f1_rtk_driver ]; then
-  rtk_previous=$(mktemp -d /tmp/f1-rtk-previous.XXXXXX)
-  for tree in build install; do
-    if [ -d "$tree/f1_rtk_driver" ]; then
-      mv "$tree/f1_rtk_driver" "$rtk_previous/$tree"
-    fi
-  done
-fi
-```
-
 ## 数据约定
 
 | 话题 | 类型 | 含义 |
