@@ -129,7 +129,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         QPushButton#primary:hover { background:#1a8b80; }
         QPushButton:checked { background:#265b8e; color:#ffffff; border-color:#4687be; }
         QPushButton:checked:hover { background:#2c699e; border-color:#6ba7d5; }
-        QLabel#title { font-size:22px; font-weight:600; }
+        QLabel#title { font-size:22px; font-weight:bold; }
         QLabel#muted { color:#a4bbcc; }
         QLabel#cameraPlaceholder { background:#0e1926; color:#a4bbcc; border:1px solid #25394b; border-radius:8px; }
         QTabWidget::pane { border:0; }

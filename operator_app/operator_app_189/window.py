@@ -104,7 +104,7 @@ class OperatorWindow(DiagnosticPanel, MappingPanel, QMainWindow):
         QPushButton#primary:disabled { background:#d9e5e4; color:#8a989f; }
         QPushButton#stop { background:#c74343; color:#ffffff; font-weight:bold; min-width:140px; }
         QPushButton#primary { background:#00877e; color:#ffffff; }
-        QLabel#title { font-size:22px; font-weight:600; }
+        QLabel#title { font-size:22px; font-weight:bold; }
         QLabel#muted { color:#687c8c; }
         QTabWidget::pane { border:0; }
         QTabBar::tab { background:#eef2f4; border:1px solid #d5e0e5; border-bottom:0; border-radius:7px 7px 0 0; padding:10px 12px; }
