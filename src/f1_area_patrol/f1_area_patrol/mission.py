@@ -1,4 +1,4 @@
-"""Run the longer part of a fixed map route from its nearest waypoint."""
+"""Continuous four-phase follower for the selected water-surface sweep."""
 from collections import deque
 from dataclasses import dataclass, fields
 import math
@@ -22,9 +22,9 @@ class Settings:
     slowdown_m: float = .35
     turn_enter_deg: float = 20.
     turn_exit_deg: float = 10.
-    drive_percent: int = 25
-    slow_percent: int = 15
-    turn_percent: int = 15
+    drive_percent: int = 15
+    slow_percent: int = 10
+    turn_percent: int = 30
 
     @classmethod
     def preset(cls, outdoor, params=None):
@@ -36,7 +36,8 @@ class Settings:
         return cls(**values).validate()
 
     def validate(self):
-        if any(not math.isfinite(getattr(self, f.name)) or getattr(self, f.name) <= 0 for f in fields(self)):
+        if any(not math.isfinite(getattr(self, f.name)) or getattr(self, f.name) <= 0
+               for f in fields(self)):
             raise ValueError("巡游参数必须是有限正数")
         if not (.10 <= self.lane_spacing_m <= 10.
                 and self.arrival_m < min(self.lookahead_m, self.slowdown_m)
@@ -54,143 +55,140 @@ class Output:
 
 
 class Mission:
+    """Follow entry -> align/track -> done, advancing at most one leg per tick."""
+
     def __init__(self, grid, route, settings, position):
         self.grid, self.route, self.settings = grid, route, settings
         self.paths = grid.paths
         if not self.paths.contains(position):
             raise WaterConnectionError("当前船位不在本次巡游连通水域内")
-        # All waypoints belong to one verified component. The nearest may
-        # require a detour even when it is inside the arrival tolerance.
         points = [route.legs[0].start, *(leg.end for leg in route.legs)]
         self.waypoint = min(range(len(points)), key=lambda i: math.dist(position, points[i]))
-        before = route.legs[:self.waypoint]
-        after = route.legs[self.waypoint:]
+        before, after = route.legs[:self.waypoint], route.legs[self.waypoint:]
         backward_m = math.fsum(math.dist(s.start, s.end) for s in before)
         forward_m = math.fsum(math.dist(s.start, s.end) for s in after)
         self.reverse = backward_m > forward_m + 1e-9
         self.legs = (tuple(Leg(s.end, s.start, s.kind) for s in reversed(before))
                      if self.reverse else after)
         self.index = self.finished_lanes = 0
+        # Kept for status/API compatibility; this follower never skips a lane.
+        self.skipped_lanes = 0
         self.total_lanes = sum(leg.kind == "lane" for leg in self.legs)
         self.region_cells = int(route.region.sum())
         self.observed = np.zeros_like(route.region)
         self.observed_cells = 0
-        first = self.legs[0]
         self.entries = deque()
+        first = self.legs[0]
         if (math.dist(position, first.start) > self.tolerance(first)
                 or not self.paths.visible(position, first.start)):
-            self._join(position, first.start)
-        self.resume()
+            path = self.paths.connect(position, first.start)
+            self.entries.extend(Leg(a, b, "entry") for a, b in zip(path, path[1:]))
+        self.phase = "entry" if self.entries else "align"
+        self.aligning = True
+        self.previous = None
 
     @property
     def entry(self):
         return self.entries[0] if self.entries else None
 
-    def _join(self, position, end):
-        path = self.paths.connect(position, end)
-        self.entries.extendleft(reversed([Leg(a, b, "entry") for a, b in zip(path, path[1:])]))
+    @property
+    def current(self):
+        if self.entries:
+            return self.entries[0]
+        if self.index < len(self.legs):
+            return self.legs[self.index]
+        return None
 
     def tolerance(self, leg):
         return min(self.settings.arrival_m, .40 * math.dist(leg.start, leg.end))
 
     def resume(self, position=None):
-        # Reacquire the unfinished leg from fresh pose without reselecting a route
-        # or crediting the distance drifted while paused.
-        if position is not None and not self.paths.contains(position):
-            raise WaterConnectionError("当前船位不在本次巡游连通水域内")
+        if position is not None:
+            if not self.paths.contains(position):
+                raise WaterConnectionError("当前船位不在本次巡游连通水域内")
+            leg = self.current
+            if leg is not None:
+                if self.entries:
+                    # Rejoin the end of the whole entry chain, not just its
+                    # first raster segment, so resume cannot discard a detour.
+                    target = self.entries[-1].end
+                else:
+                    along, _, _ = self._projection(position, leg)
+                    length = math.dist(leg.start, leg.end)
+                    t = min(1., max(0., along / length)) if length > 1e-9 else 0.
+                    target = (leg.start[0] + t*(leg.end[0]-leg.start[0]),
+                              leg.start[1] + t*(leg.end[1]-leg.start[1]))
+                self.entries.clear()
+                if (math.dist(position, target) > self.tolerance(leg)
+                        or not self.paths.visible(position, target)):
+                    path = self.paths.connect(position, target)
+                    self.entries.extend(Leg(a, b, "entry") for a, b in zip(path, path[1:]))
         self.previous = None
         self.aligning = True
-        self.drive_from = None
-        self.correcting_drift = False
+        self.phase = "entry" if self.entries else ("done" if self.index >= len(self.legs) else "align")
 
-    def _course_leaves_water(self, position, distance):
-        # Measure motion over a short baseline. A single RTK update or the
-        # motion during a turn is too noisy to predict sideways drift.
-        if self.drive_from is None:
-            self.drive_from = position
-            return False
-        travel = math.dist(position, self.drive_from)
-        if travel < min(.25, self.settings.lookahead_m*.25):
-            return False
-        dx = (position[0] - self.drive_from[0])/travel
-        dy = (position[1] - self.drive_from[1])/travel
-        self.drive_from = position
-        projected = position[0]+distance*dx, position[1]+distance*dy
-        return not self.paths.visible(position, projected)
-
-    def _aim(self, position, leg):
+    def _projection(self, position, leg):
         dx, dy = leg.end[0]-leg.start[0], leg.end[1]-leg.start[1]
         length = math.hypot(dx, dy)
+        if length <= 1e-9:
+            return 0., 0., leg.end
         x, y = position[0]-leg.start[0], position[1]-leg.start[1]
         along = (x*dx + y*dy)/length
         cross = (y*dx - x*dy)/length
-        t = min(1., (max(0., along) + self.settings.lookahead_m)/length)
-        return (leg.start[0]+t*dx, leg.start[1]+t*dy), along >= length, cross
+        projected = min(length, max(0., along))
+        return along, cross, (leg.start[0]+projected*dx/length,
+                              leg.start[1]+projected*dy/length)
 
-    def _can_advance(self, position, leg):
-        """The arrival tolerance must not let a lookahead cut across a corner."""
-        if not self.paths.visible(position, leg.end):
-            return False
-        if self.entries:
-            following = self.entries[1] if len(self.entries) > 1 else self.legs[self.index]
-        elif self.index+1 < len(self.legs):
-            following = self.legs[self.index+1]
-        else:
-            return True
-        # A rejoin after drifting may end partway along the unfinished leg.
-        aim, _, _ = self._aim(position, following)
-        return self.paths.visible(position, aim)
+    def _lookahead(self, position, leg, along):
+        length = math.dist(leg.start, leg.end)
+        distance = min(length, max(0., along) + self.settings.lookahead_m)
+        yaw = math.atan2(leg.end[1]-leg.start[1], leg.end[0]-leg.start[0])
+        return leg.start[0]+distance*math.cos(yaw), leg.start[1]+distance*math.sin(yaw)
 
-    def update(self, pose):
+    def update(self, pose, *, now=None):
+        del now  # transitions are tick-based; no dwell or stationary timer
         position, yaw = pose[:2], pose[2]
         if not self.paths.contains(position):
             raise WaterConnectionError("当前船位不在本次巡游连通水域内")
-        leg = self.entry or self.legs[self.index]
-        c = self.settings
-        aim, beyond, cross = self._aim(position, leg)
-        remaining = math.dist(position, leg.end)
-        passed = leg.kind == "lane" and beyond
-        if passed and abs(cross) > self.route.spacing / 2:
-            raise ValueError("船已越过本趟终点且横偏超过半个航线间距")
-        advance = (remaining <= self.tolerance(leg) or passed) and self._can_advance(position, leg)
-        if not advance and not self.paths.visible(position, aim):
-            # Drift or a pause can invalidate a previously clear shortcut.
-            # Rejoin the same leg through mapped water, without counting entry.
-            self._join(position, aim)
-            self.resume()
+        leg = self.current
+        if leg is None:
+            self.phase = "done"
             return Output()
-        if leg.kind == "lane":
-            start = self.previous if (self.previous is not None and
-                                      self.paths.visible(self.previous, position)) else position
-            self.observed_cells += mark_band(self.observed, self.grid, start, position,
-                                             self.route.spacing, self.route.region)
-        self.previous = position
-        if advance:
-            if self.entry:
+        length = math.dist(leg.start, leg.end)
+        along, cross, _ = self._projection(position, leg)
+        distance = math.dist(position, leg.end)
+        passed = leg.kind == "lane" and along >= length
+        if distance <= self.tolerance(leg) + 1e-9:
+            passed = True
+        if passed:
+            if leg.kind == "lane" and abs(cross) > .5*self.route.spacing + 1e-9:
+                raise WaterConnectionError("越过主线终点且横偏超过半个航线间距，已安全暂停")
+            if self.entries:
                 self.entries.popleft()
+                self.phase = "entry" if self.entries else "align"
             else:
                 self.index += 1
-                self.finished_lanes += leg.kind == "lane"
-            self.resume()
-            return Output()
-        bearing = math.atan2(aim[1] - position[1], aim[0] - position[0])
+                self.finished_lanes += int(leg.kind == "lane")
+                self.phase = "done" if self.index >= len(self.legs) else "align"
+            self.aligning = True
+            self.previous = None
+            return Output()  # exactly one STOP tick, next tick follows the next leg
+
+        aim = self._lookahead(position, leg, along)
+        if not self.paths.visible(position, aim):
+            raise WaterConnectionError("当前航段前视路径经过非可通行水域，已停车")
+        bearing = math.atan2(aim[1]-position[1], aim[0]-position[0])
         error = math.degrees(math.atan2(math.sin(bearing-yaw), math.cos(bearing-yaw)))
-        if self.correcting_drift and abs(error) <= .25*c.turn_exit_deg:
-            self.correcting_drift = False
-        self.aligning = self.correcting_drift or abs(error) > (c.turn_exit_deg if self.aligning else c.turn_enter_deg)
-        if not self.aligning:
-            # A visible aim alone is insufficient at an island corner: the
-            # heading hysteresis could allow forward motion into the island.
-            distance = min(c.lookahead_m, math.dist(position, aim))
-            forward = (position[0] + distance*math.cos(yaw), position[1] + distance*math.sin(yaw))
-            self.aligning = not self.paths.visible(position, forward)
-            # Current can push the boat outside the mapped strip despite a
-            # valid bow heading. Tighten steering briefly toward the existing
-            # aim. Ground motion never replaces the measured bow heading.
-            if (self.grid.outdoor and not self.aligning and self._course_leaves_water(position, distance)
-                    and abs(error) > .25*c.turn_exit_deg):
-                self.correcting_drift = self.aligning = True
+        self.aligning = abs(error) > (self.settings.turn_exit_deg if self.aligning
+                                      else self.settings.turn_enter_deg)
+        self.phase = "align" if self.aligning else ("entry" if leg.kind == "entry" else "track")
         if self.aligning:
-            self.drive_from = None
-            return Output("LEFT" if error > 0 else "RIGHT", c.turn_percent)
-        return Output("FORWARD", c.slow_percent if remaining < c.slowdown_m else c.drive_percent)
+            return Output("LEFT" if error > 0 else "RIGHT", self.settings.turn_percent)
+
+        if leg.kind == "lane":
+            start = self.previous if self.previous is not None else position
+            self.observed_cells += mark_band(self.observed, self.grid, start, position,
+                                             self.route.spacing, self.route.region)
+            self.previous = position
+        slow = distance < self.settings.slowdown_m
+        return Output("FORWARD", self.settings.slow_percent if slow else self.settings.drive_percent)

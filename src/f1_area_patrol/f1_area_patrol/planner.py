@@ -167,8 +167,9 @@ def plan(grid, spacing, heading_deg=None):
     region = np.flipud(grid.paths.mask)
     hull = envelope(grid.paths.mask)
     candidates = []
+    inset_m = .35 if grid.outdoor else .50
     for yaw in directions(grid, hull, heading_deg):
-        zones = scan_zones(grid.paths, hull, spacing, yaw)
+        zones = scan_zones(grid.paths, hull, spacing, yaw, inset_m)
         if not zones:
             continue
         lines = [line for zone in zones for line in zone]

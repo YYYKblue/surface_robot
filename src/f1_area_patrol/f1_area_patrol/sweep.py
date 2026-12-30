@@ -137,7 +137,7 @@ def directions(grid, hull, heading_deg):
         yield angle + math.pi/2
 
 
-def scan_zones(paths, hull, spacing, yaw):
+def scan_zones(paths, hull, spacing, yaw, inset_m):
     """Clip centred, equally spaced lines directly against the water mask.
 
     Connectivity is independent of heading. Never rasterize an entire rotated
@@ -161,7 +161,7 @@ def scan_zones(paths, hull, spacing, yaw):
             length = (hi-lo)*(right-left)*paths.res
             if length <= 1e-7:
                 continue
-            trim = min(.35, length*.25)
+            trim = min(inset_m, length*.25)
             x0 = left+lo*(right-left)+trim/paths.res
             x1 = left+hi*(right-left)-trim/paths.res
             spans.append((x0, x1, length-2*trim))

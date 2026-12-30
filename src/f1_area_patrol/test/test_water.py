@@ -90,7 +90,7 @@ def test_supercover_corner_edge_and_subcell_graze():
     assert all(paths.visible(s.start, s.end) for s in route.legs)
 
 
-def test_entry_around_wall_even_within_arrival_tolerance_and_after_drift():
+def test_entry_around_wall_even_within_arrival_tolerance_at_start():
     free = np.ones((60, 100), bool)
     free[:55, 50] = False
     grid = grid_from_mask(free, .05)
@@ -100,55 +100,53 @@ def test_entry_around_wall_even_within_arrival_tolerance_and_after_drift():
     mission = Mission(grid, route, Settings(), start)
     assert math.dist(start, leg.start) < mission.tolerance(leg)
     assert len(mission.entries) > 1 and any(s.end[1] > 2.75 for s in mission.entries)
-    for step in list(mission.entries):
+    for i, step in enumerate(list(mission.entries)):
         assert grid.paths.visible(step.start, step.end)
-        assert mission.update((*step.end, 0.)) == Output()
+        assert mission.update((*step.end, 0.), now=i) == Output()
     assert not mission.entry and not mission.observed_cells
     mission.resume(start)
-    assert mission.update((*start, 0.)) == Output() and mission.entry
-    assert not mission.observed_cells
-    assert all(grid.paths.visible(s.start, s.end) for s in mission.entries)
-    with pytest.raises(WaterConnectionError):
-        mission.update((2.52, 1.5, 0.))
+    assert mission.entry is not None
+    assert all(grid.paths.visible(step.start, step.end) for step in mission.entries)
+    assert mission.update((*start, 0.)).direction in ("LEFT", "RIGHT")
+    assert mission.index == 0
 
 
-def test_steering_hysteresis_does_not_take_a_shortcut_through_the_wall():
+def test_follow_fixed_legs_with_water_connectivity_checks(monkeypatch):
     free = np.ones((60, 100), bool)
-    free[:55, 50] = False
     grid = grid_from_mask(free, .05)
-    leg = Leg((2.6, 1.5), (4.7, 1.5), "lane")
-    route = Plan((leg,), np.flipud(free), np.zeros_like(free), 0., 0., .8)
-    pose, yaw = (2.45, 1.5), 0.
-    mission = Mission(grid, route, Settings(), pose)
-    for _ in range(1200):
-        demand = mission.update((*pose, yaw))
-        if mission.index == len(mission.legs):
-            break
-        if demand.direction in ("LEFT", "RIGHT"):
-            yaw += .04 if demand.direction == "LEFT" else -.04
-        if demand.direction == "FORWARD":
-            next_pose = pose[0]+.012*math.cos(yaw), pose[1]+.012*math.sin(yaw)
-            assert grid.paths.visible(pose, next_pose)
-            pose = next_pose
-    assert mission.finished_lanes == 1
+    route = plan(grid, .4, heading_deg=0.)
+    first = route.legs[0]
+    mission = Mission(grid, route, Settings(), first.start)
+
+    checks = {"contains": 0, "visible": 0}
+    for method in checks:
+        original = getattr(grid.paths, method)
+        def counted(*args, _method=method, _original=original):
+            checks[_method] += 1
+            return _original(*args)
+        monkeypatch.setattr(grid.paths, method, counted)
+    yaw = math.atan2(first.end[1]-first.start[1], first.end[0]-first.start[0])
+    assert mission.update((*first.start, yaw)) == Output("FORWARD", 15)
+    assert mission.update((*first.end, yaw)) == Output()
+    assert mission.index == 1 and checks["contains"] == 2 and checks["visible"] >= 1
 
 
-def test_outdoor_drift_toward_unknown_corrects_early_and_pause_resets_course():
+def test_outdoor_drift_uses_normal_heading_thresholds():
     free = np.ones((60, 300), bool)
     grid = grid_from_mask(free, .1, outdoor=True)
     leg = Leg((.5, 5.5), (29., 5.5), "lane")
     route = Plan((leg,), np.flipud(free), np.zeros_like(free), 0., 0., 4.)
     mission = Mission(grid, route, Settings.preset(True), leg.start)
-    assert mission.update((*leg.start, 0.)) == Output("FORWARD", 25)
+    assert mission.update((*leg.start, 0.)) == Output("FORWARD", 15)
     # Bow still parallel to the lane. The last displacement predicts a
     # crossing of the water edge before the nominal lookahead point.
-    assert mission.update((.8, 5.68, 0.)) == Output("RIGHT", 15)
-    assert mission.update((.8, 5.68, -.04)) == Output("RIGHT", 15)
-    assert mission.update((.8, 5.68, -.12)) == Output("FORWARD", 25)
+    assert mission.update((.8, 5.68, 0.)) == Output("FORWARD", 15)
+    assert mission.update((.8, 5.68, .4)) == Output("RIGHT", 30)
+    assert mission.update((.8, 5.68, -.12)) == Output("FORWARD", 15)
     mission.resume((1.1, 5.85))
-    assert mission.update((1.1, 5.85, -.1)) == Output("FORWARD", 25)
+    assert mission.update((1.1, 5.85, -.1)) == Output("FORWARD", 15)
     with pytest.raises(WaterConnectionError):
-        mission.update((1.5, 6.01, 0.))
+        mission.resume((1.5, 6.01))
 
 
 @pytest.mark.parametrize("outdoor,length,width,current,expected", [
@@ -170,8 +168,8 @@ def test_long_lanes_with_cross_current_and_delayed_turn_response(outdoor, length
     # only exercise the follower and are not calibrated vessel dynamics.
     # Keep the model gain fixed when changing the patrol drive setting.
     metres_per_second_per_percent = .5 / 18
-    for _ in range(40000):
-        demand = mission.update((x, y, yaw))
+    for tick in range(40000):
+        demand = mission.update((x, y, yaw), now=tick*.1)
         if mission.index == len(mission.legs):
             break
         target = metres_per_second_per_percent*demand.percent if demand.direction == "FORWARD" else 0.

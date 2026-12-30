@@ -32,7 +32,7 @@ def test_centered_lines_and_bank_inset():
     # The continuous water boundary is at 48 * res, including the last cell.
     assert ys[0] == pytest.approx(48*g.res - ys[-1])
     for leg in lanes:
-        assert sorted((leg.start[0], leg.end[0])) == pytest.approx([.35, 4.45])
+        assert sorted((leg.start[0], leg.end[0])) == pytest.approx([.50, 4.30])
     assert all(a.end == b.start for a, b in zip(p.legs, p.legs[1:]))
     assert np.all(p.region) and p.band.any()
 
@@ -89,53 +89,91 @@ def test_tie_forward_and_no_entry_from_outside_map():
     m = Mission(g, p, Settings(), (2.5, .1))
     assert m.waypoint == 1 and not m.reverse
     assert m.entry == Leg((2.5, .1), (2.5, .5), "entry")
-    assert m.update((2.5, .1, math.pi/2)) == Output("FORWARD", 25)
+    assert m.update((2.5, .1, math.pi/2)) == Output("FORWARD", 15)
     assert m.update((2.5, .5, math.pi/2)) == Output()
     assert m.entry is None and m.index == m.observed_cells == 0
 
 
-def test_hysteresis_slowdown_end_tolerance_and_excess_overshoot():
-    g, p = rectangular_route()
-    m = Mission(g, p, Settings(), p.legs[0].start)
-    assert m.update((.5, .5, math.radians(16))) == Output("RIGHT", 15)
-    assert m.update((.5, .5, math.radians(9))) == Output("FORWARD", 25)
-    assert m.update((.5, .5, math.radians(19))) == Output("FORWARD", 25)
-    assert m.update((.5, .5, math.radians(-21))) == Output("LEFT", 15)
-    assert m.update((4.2, .5, 0.)) == Output("FORWARD", 15)
-    assert m.update((4.53, .88, 0.)) == Output()
-    assert m.index == m.finished_lanes == 1
-    assert m.update((4.5, .6, 0.)) == Output("LEFT", 15)
-    assert m.update((4.5, 1.11, math.pi/2)) == Output()
-    assert m.index == 2
-    with pytest.raises(ValueError, match="越过"):
-        m.update((.49, 1.71, math.pi))
-
-
-def test_short_leg_and_stationary_feedback():
-    g, p = rectangular_route()
-    p.legs = (Leg((2., 1.), (2.25, 1.), "lane"),)
-    m = Mission(g, p, Settings(), (2., 1.))
-    for _ in range(1100):
-        assert m.update((2., 1., math.pi/2)) == Output("RIGHT", 15)
-        assert m.update((2., 1., 0.)) == Output("FORWARD", 15)
-    assert m.update((2.14, 1., 0.)) == Output("FORWARD", 15)
-    assert m.update((2.16, 1., 0.)) == Output()
-
-
-@pytest.mark.parametrize("xy", [(.7, .3), (4.56, 1.27), (.3, 1.7)])
-def test_drive_sequence_and_coverage(xy):
+def test_b_follower_hysteresis_outputs_and_slowdown():
     g, route = rectangular_route()
-    m = Mission(g, route, Settings(), xy)
-    x, y = xy
-    yaw = 0.
-    for _ in range(4000):
-        demand = m.update((x, y, yaw))
-        if m.index == len(m.legs):
-            break
-        if demand.direction in ("LEFT", "RIGHT"):
-            yaw += .04 if demand.direction == "LEFT" else -.04
-        if demand.direction == "FORWARD":
-            x += .012*math.cos(yaw)
-            y += .012*math.sin(yaw)
-    assert m.index == len(m.legs) and m.finished_lanes == m.total_lanes
-    assert 0 < m.observed_cells <= m.region_cells
+    m = Mission(g, route, Settings(), route.legs[0].start)
+    assert m.update((.5, .5, math.radians(21))) == Output("RIGHT", 30)
+    assert m.update((.5, .5, math.radians(9))) == Output("FORWARD", 15)
+    assert m.update((.5, .5, math.radians(19))) == Output("FORWARD", 15)
+    assert m.update((.5, .5, math.radians(-21))) == Output("LEFT", 30)
+    assert m.update((4.20, .5, 0.)) == Output("FORWARD", 10)
+
+
+def test_arbitrary_position_entry_and_water_connectivity():
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), (2.5, .1))
+    assert m.phase == "entry" and m.entry.kind == "entry"
+    assert m.update((2.5, .1, math.pi/2)) == Output("LEFT", 30)
+    assert m.update((*m.entry.end, math.atan2(m.entry.end[1]-m.entry.start[1],
+                                              m.entry.end[0]-m.entry.start[0]))) == Output()
+    assert m.index == 0
+    with pytest.raises(ValueError, match="连通水域"):
+        Mission(g, route, Settings(), (2.5, -1.))
+
+
+def test_forward_reverse_and_longer_side_selection():
+    g, route = rectangular_route()
+    forward = Mission(g, route, Settings(), (.55, .52))
+    reverse = Mission(g, route, Settings(), (4.46, 1.31))
+    assert not forward.reverse and forward.legs[0].start == route.legs[0].start
+    assert reverse.reverse and reverse.legs[0].start == route.legs[1].end
+
+
+def test_lane_endpoint_crossing_allows_half_spacing_drift():
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), route.legs[0].start)
+    assert m.update((4.51, .5 + .39, 0.)) == Output()
+    assert m.index == 1 and m.finished_lanes == 1
+    assert m.update((4.5, .7, math.pi/2)) == Output("FORWARD", 15)
+
+
+def test_excessive_cross_track_overshoot_faults_without_chasing_or_skipping():
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), route.legs[0].start)
+    with pytest.raises(ValueError, match="横偏"):
+        m.update((4.51, 1.0, 0.))
+    assert m.index == m.finished_lanes == m.skipped_lanes == 0
+
+
+def test_short_lane_and_one_segment_per_control_tick():
+    g, route = rectangular_route()
+    route.legs = (Leg((1., 1.), (1.3, 1.), "lane"),
+                  Leg((1.3, 1.), (1.3, 1.3), "transfer"),
+                  Leg((1.3, 1.3), (2., 1.3), "lane"))
+    m = Mission(g, route, Settings(), route.legs[0].start)
+    assert m.update((1.20, 1., 0.)) == Output()
+    assert m.index == 1
+    # STOP lasts exactly this call; the immediately following tick computes turn.
+    assert m.update((1.3, 1., 0.)) == Output("LEFT", 30)
+    assert m.index == 1
+    assert m.update((1.3, 1.3, math.pi/2)) == Output()
+    assert m.index == 2
+
+
+def test_no_fixed_wait_and_no_multiple_segment_skip():
+    g, route = rectangular_route()
+    m = Mission(g, route, Settings(), route.legs[0].start)
+    assert m.update((4.51, .5, 0.)) == Output()
+    assert m.update((4.5, .6, 0.)) == Output("LEFT", 30)
+    assert m.index == 1
+    assert m.update((4.5, 1.31, math.pi/2)) == Output()
+    assert m.index == 2
+    assert m.update((3.5, 1.3, math.pi)) == Output("FORWARD", 15)
+
+
+def test_outdoor_parameters_and_turn_outputs():
+    g = water(np.ones((240, 400), np.uint8), outdoor=True)
+    route = plan(g, 4., heading_deg=0.)
+    first = route.legs[0]
+    assert sorted((first.start[0], first.end[0])) == pytest.approx([.35, 19.65])
+    m = Mission(g, route, Settings.preset(True), first.start)
+    x, y = first.end
+    assert m.update((x-1.4, y, 0.)) == Output("FORWARD", 10)
+    assert m.update((x, y, 0.)) == Output()
+    assert m.phase == "align"
+    assert m.update((x, y, 0.)) == Output("LEFT", 30)

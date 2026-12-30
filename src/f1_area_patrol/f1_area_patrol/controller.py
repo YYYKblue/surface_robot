@@ -278,9 +278,11 @@ class PatrolNode(Node):
         if output.percent:
             deadline = min(deadline, self.pose_ns + 300_000_000,
                            self.loc.get("stamp_ns", 0) + 500_000_000)
+        # Only forward travel is front-wheel-only. Turns and STOP use all four wheels.
+        mode = ActuatorCommand.FRONT if output.direction == "FORWARD" else ActuatorCommand.BOTH
         msg = ActuatorCommand(computed_at=stamp(now), valid_until=stamp(deadline),
             direction=getattr(ActuatorCommand, output.direction), speed_percent=output.percent,
-            mode=ActuatorCommand.BOTH)
+            mode=mode)
         self.preview.publish(msg)
         if self.lease:
             self.lease.publish(msg)
@@ -377,7 +379,7 @@ class PatrolNode(Node):
             resume_sequence=self.resume_sequence, pause_kind=self.pause_kind, completed_at_ns=self.completed,
             plan_id=self.plan_id, water_source=self.grid.source, lane_spacing_m=self.spacing, completion_scope="area_patrol",
             reachable_m2=(m.region_cells if m else self.plan_cells if self.route else 0)*self.grid.res**2,
-            lanes_done=m.finished_lanes if m else 0,
+            lanes_done=m.finished_lanes if m else 0, lanes_skipped=m.skipped_lanes if m else 0,
             lane_count=m.total_lanes if m else preview_lanes, preview_lane_count=preview_lanes,
             area_coverage=m.observed_cells/m.region_cells if m else 0.,
             skipped_m2=result_route.skipped_m2 if result_route else 0.,

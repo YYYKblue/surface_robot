@@ -91,7 +91,8 @@ def test_preview_pause_resume_and_fault(tmp_path):
         rclpy.shutdown()
 
 
-def test_services_hold_and_release_simulated_bridge(tmp_path):
+@pytest.mark.parametrize("fault", ["takeover", "unreachable"])
+def test_services_hold_and_release_simulated_bridge(tmp_path, fault):
     """Exercise async start, fault stop and the actual actuator topic over local DDS."""
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
@@ -157,22 +158,46 @@ def test_services_hold_and_release_simulated_bridge(tmp_path):
         reply = start.call_async(Trigger.Request())
         wait_for(reply.done)
         assert reply.result().success
-        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 25 for c in commands))
+        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 15 for c in commands))
+        if fault == "unreachable":
+            xy = (first.start[0], -5.)
+            wait_for(lambda: node.phase == "PAUSED")
+            wait_for(lambda: bool(releases) and commands[-1].direction == ActuatorCommand.STOP)
+            assert node.phase == "PAUSED" and node.pause_kind == "fault"
+            assert "连通水域" in node.reason and not node.lease.token
+            assert commands[-1].speed_percent == 0 and node.mission.finished_lanes == 0
+            return
         heading = yaw
         yaw = heading - math.pi/2
-        wait_for(lambda: any(c.direction == ActuatorCommand.LEFT and c.speed_percent == 15 for c in commands))
+        wait_for(lambda: any(c.direction == ActuatorCommand.LEFT and c.speed_percent == 30 for c in commands))
         yaw = heading + math.pi/2
-        wait_for(lambda: any(c.direction == ActuatorCommand.RIGHT and c.speed_percent == 15 for c in commands))
+        wait_for(lambda: any(c.direction == ActuatorCommand.RIGHT and c.speed_percent == 30 for c in commands))
         yaw = heading
         xy = first.end[0] - .30*math.cos(yaw), first.end[1] - .30*math.sin(yaw)
-        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 15 for c in commands))
+        wait_for(lambda: any(c.direction == ActuatorCommand.FORWARD and c.speed_percent == 10 for c in commands))
         assert state.owner.startswith("patrol:") and all(c.token=="patrol-token" and not c.brush_enabled for c in commands)
         for command in commands:
             assert not command.thrust_enabled and command.thrust_percent == command.brush_percent == 0.
-            assert command.mode == ActuatorCommand.BOTH
+            assert command.mode == {
+                ActuatorCommand.FORWARD: ActuatorCommand.FRONT,
+                ActuatorCommand.LEFT: ActuatorCommand.BOTH,
+                ActuatorCommand.RIGHT: ActuatorCommand.BOTH,
+                ActuatorCommand.STOP: ActuatorCommand.BOTH,
+            }[command.direction]
+        # Segment completion emits one STOP tick before the next segment command.
+        xy = first.end
+        commands.clear()
+        wait_for(lambda: any(c.direction == ActuatorCommand.STOP for c in commands))
+        wait_for(lambda: commands[-1].direction in (ActuatorCommand.LEFT, ActuatorCommand.RIGHT))
+        stopped = commands[next(i for i,c in enumerate(commands) if c.direction == ActuatorCommand.STOP):-1]
+        assert len(stopped) == 1 and not releases
+        assert all(c.direction == ActuatorCommand.STOP and c.speed_percent == 0
+                   and c.mode == ActuatorCommand.BOTH and c.token == "patrol-token" for c in stopped)
+        assert commands[-1].sequence == stopped[0].sequence + 1
+        assert commands[-1].mode == ActuatorCommand.BOTH and commands[-1].speed_percent == 30
         state.source = "RC"
         wait_for(lambda: bool(releases) and commands[-1].direction==ActuatorCommand.STOP and not commands[-1].thrust_enabled)
-        assert commands[-1].speed_percent == 0
+        assert commands[-1].mode == ActuatorCommand.BOTH and commands[-1].speed_percent == 0
         assert releases == ["patrol-token"] and node.pause_kind=="fault" and not node.lease.token
     finally:
         executor.shutdown()
@@ -238,7 +263,9 @@ def test_outdoor_preset_patrol_readiness_and_unchanged_identity_gates(outdoor_ma
         feedback()
         assert action("start").success
         feedback(x=12.05)  # unknown cell
-        assert node.pause_kind == "fault" and "连通水域" in node.reason
+        assert node.phase == "PAUSED" and node.pause_kind == "fault"
+        assert "连通水域" in node.reason
+        assert not action("resume").success and action("cancel").success
     finally:
         node.destroy_node()
         rclpy.shutdown()
